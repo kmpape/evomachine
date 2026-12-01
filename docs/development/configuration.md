@@ -153,7 +153,7 @@ name.
 | Field | Type/default | Meaning and validation | Editable |
 | --- | --- | --- | --- |
 | `directory` | `Path \| str`, required | Output directory. Created when requested. | GUI/startup |
-| `filename_pattern` | `str = "FOV{fov_id}_{timestamp}_{callback_id}"` | Non-empty Python format pattern using only `FileNameField`. Used for frames and z-stack files. | GUI/startup |
+| `filename_pattern` | `str = "{file_id}_{light}_FOV{fov_id}_{datetime}"` | Non-empty Python format pattern using only `FileNameField`. Used for frames and z-stack files. | GUI/startup |
 | `file_id_digits` | `int = 6` | Zero-padded width of `{file_id}`, in `[1, 12]`. | startup/code |
 | `create_directory` | `bool = True` | Create a missing output directory. | startup/code |
 | `time_config` | `TimeConfig()` | Timestamp/timezone formatting. | startup/code |
@@ -182,9 +182,11 @@ start/end times. A stopped or failed stack still saves its acquired planes with
 `complete: false`. Every plane's `Frame.saved_paths` entry is the stack file.
 Load stacks with `FileManager.load_frame()` or `tifffile.imread()`.
 
-For example, `{file_id}_{light}_FOV{fov_id}_Z{z_range}_{datetime}` names a
-stack `000123_450NM_FOV3_Z-10,1,10_261108_155754.tiff` and a single frame
-`000124_450NM_FOV3_Z5012.5_261108_155754.tiff`.
+The default pattern names a stack or frame
+`000123_450NM_FOV3_261108_155754.tiff`; coordinates remain in TIFF metadata
+rather than being duplicated in its filename. Users who want the stack range
+visible can select `{file_id}_{light}_FOV{fov_id}_Z{z_range}_{datetime}`, which
+names a stack `000123_450NM_FOV3_Z-10,1,10_261108_155754.tiff`.
 
 ## Peripheral configuration
 

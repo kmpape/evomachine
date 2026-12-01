@@ -325,6 +325,7 @@ def test_filename_config_validation_and_updates(tmp_path) -> None:
     config = FileNameConfig(directory=tmp_path)
 
     assert config.directory == tmp_path
+    assert config.filename_pattern == "{file_id}_{light}_FOV{fov_id}_{datetime}"
     assert config.time_config.timezone_name == "Europe/London"
     assert config.updated(filename_pattern="{frame_id}").filename_pattern == "{frame_id}"
     assert config.update_from_mapping({"filename_pattern": "{channel}"}).filename_pattern == "{channel}"
@@ -521,7 +522,7 @@ def test_default_and_configured_filename_generation(tmp_path) -> None:
 
     filename = manager.get_filename(frame_metadata=frame_metadata)
     assert filename.parent == tmp_path
-    assert filename.name.startswith("FOV3_2026-01-02_03-04-05-006000+0000_")
+    assert filename.name == "000001_450NM_FOV3_260102_030405.tiff"
     assert filename.suffix == ".tiff"
 
     manager.update_config(
@@ -852,8 +853,8 @@ def test_save_z_stack_uses_the_shared_default_pattern(tmp_path) -> None:
     manager = FileManager(FileNameConfig(directory=tmp_path))
     planes = _stack_planes(fov_id=UNKNOWN_FOV_ID)
     path = manager.save_z_stack(stack=_plane_images(planes), frame_metadata=planes, centre_z=7.0)
-    assert path.name == "FOV_2026-11-08_15-57-54-123456+0000_.tiff"
-    assert not (tmp_path / FileManager.FILE_ID_COUNTER_FILENAME).exists()
+    assert path.name == "000001_450NM_FOV_261108_155754.tiff"
+    assert (tmp_path / FileManager.FILE_ID_COUNTER_FILENAME).read_text().strip() == "1"
 
 
 def test_save_z_stack_small_stacks_load_as_planes_and_ids_are_shared(tmp_path) -> None:

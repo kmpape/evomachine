@@ -49,7 +49,7 @@ class FileNameConfig(EvoConfig):
     """Configuration object for FileManager output paths and filename patterns."""
 
     directory: Path
-    filename_pattern: str = "FOV{fov_id}_{timestamp}_{callback_id}"
+    filename_pattern: str = "{file_id}_{light}_FOV{fov_id}_{datetime}"
     file_id_digits: int = 6
     "Zero-padded width of the {file_id} filename field."
     create_directory: bool = True

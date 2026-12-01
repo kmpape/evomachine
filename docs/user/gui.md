@@ -113,7 +113,9 @@ and is saved only when saving is enabled.
 A Z-stack owns its relative start, end, and step values. Use **Configure** in the
 Z Stack Acquisition section to edit them; cancelling keeps the active values.
 When saving is enabled, the whole stack is saved as one multi-page TIFF (one per
-channel) named with the active filename pattern. A pattern such as
+channel) named with the active filename pattern. The default pattern gives names
+like `000123_450NM_FOV3_261108_155754.tiff`, with coordinates retained in TIFF
+metadata rather than duplicated in the filename. A custom pattern such as
 `{file_id}_{light}_FOV{fov_id}_Z{z_range}_{datetime}` gives names like
 `000123_450NM_FOV3_Z-10,1,10_261108_155754.tiff`. Saved stacks can be reopened
 from the saved-images list.
