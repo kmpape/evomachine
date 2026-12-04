@@ -352,10 +352,7 @@ def _log_filename(logging_config: EvoLoggingConfig = DEFAULT_LOGGING_CONFIG) -> 
         Log filename.
     """
     timestamp = now(config=logging_config.time_config)
-    return (
-        f"evom_{format_timestamp_for_filename(value=timestamp, config=logging_config.time_config)}_"
-        f"{format_timezone_id(value=timestamp, config=logging_config.time_config)}.log"
-    )
+    return f"evom_{format_timestamp_for_filename(value=timestamp, config=logging_config.time_config)}.log"
 
 
 # Add a file handler for consolidated logging

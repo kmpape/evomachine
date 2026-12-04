@@ -116,9 +116,12 @@ def test_evo_formatter_uses_timezone_identifier() -> None:
     assert "+0000" not in rendered
 
 
-def test_default_log_filename_includes_timezone_identifier() -> None:
+@pytest.mark.parametrize("month, offset", [(1, "+0000"), (7, "+0100")])
+def test_default_log_filename_uses_offset_without_timezone_name(
+    monkeypatch: pytest.MonkeyPatch, month: int, offset: str,
+) -> None:
     """
-    Check generated log filenames include a timezone identifier.
+    Check log filenames retain the UTC offset without appending the timezone name.
 
     Parameters
     ----------
@@ -128,9 +131,10 @@ def test_default_log_filename_includes_timezone_identifier() -> None:
     -------
     None
     """
-    assert config_module.filename.startswith("evom_")
-    assert "Europe-London" in config_module.filename
-    assert config_module.filename.endswith(".log")
+    timestamp = datetime(2026, month, 2, 3, 4, 5, 6000, tzinfo=ZoneInfo("Europe/London"))
+    monkeypatch.setattr(config_module, "now", lambda **kwargs: timestamp)
+
+    assert config_module._log_filename() == f"evom_2026-{month:02d}-02_03-04-05-006000{offset}.log"
 
 
 def test_logging_config_accepts_binding_level() -> None:
