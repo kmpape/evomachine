@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any
+
+from evomachine.bindings.mmc.peripheralcontroller import MMCPeripheralController
 
 import numpy as np
 
@@ -16,13 +17,12 @@ class MMCCamera(Camera):
     def __init__(
             self,
             image: ImageConfigType,
+            peripheral_ctrl: MMCPeripheralController,
             name: str = DEFAULT_NAME,
             default_exposure_time: float | int = 200,
             readout_mode: CameraReadoutMode | None = None,
             check_initialised: bool = True,
             check_alive: bool = True,
-            core: Any | None = None,
-            studio: Any | None = None,
             camera_device: str = "Camera-1",
             readout_mode_property: str = "Port",
     ):
@@ -43,10 +43,8 @@ class MMCCamera(Camera):
             If True, inherited public methods require successful initialise().
         check_alive
             If True, inherited public methods require the camera to report alive.
-        core
-            Optional injected pycromanager Core-compatible object.
-        studio
-            Optional injected pycromanager Studio-compatible object.
+        peripheral_ctrl
+            Controller owning the Core and Studio connections.
         camera_device
             Micro-Manager device name used when setting imaging mode.
         readout_mode_property
@@ -56,8 +54,9 @@ class MMCCamera(Camera):
         -------
         None
         """
-        self.core: Any | None = core
-        self.studio: Any | None = studio
+        if not isinstance(peripheral_ctrl, MMCPeripheralController):
+            raise TypeError("MMCPeripheralController is required")
+        self.peripheral_ctrl = peripheral_ctrl
         self.camera_device: str = camera_device
         self.readout_mode_property: str = readout_mode_property
         super().__init__(
@@ -84,18 +83,15 @@ class MMCCamera(Camera):
         bool
             True when a Core object is available.
         """
-        if self.core is None:
-            from pycromanager import Core
+        return self.peripheral_ctrl.is_initialised() and self.peripheral_ctrl.is_alive()
 
-            self.core = Core()
-        if self.studio is None:
-            try:
-                from pycromanager import Studio
+    @property
+    def core(self):
+        return self.peripheral_ctrl.core
 
-                self.studio = Studio()
-            except Exception:
-                self.studio = None
-        return self.core is not None
+    @property
+    def studio(self):
+        return self.peripheral_ctrl.studio
 
     def _finalise(self, force: bool = False) -> None:
         """
@@ -126,7 +122,7 @@ class MMCCamera(Camera):
         bool
             True when Core is not None.
         """
-        return self.core is not None
+        return self.peripheral_ctrl.is_alive()
 
     def _stop(self) -> None:
         """

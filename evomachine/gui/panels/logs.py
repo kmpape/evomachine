@@ -5,6 +5,7 @@ from html import escape
 from PyQt5.QtCore import QTimer
 from PyQt5.QtGui import QFontDatabase
 from PyQt5.QtWidgets import QPlainTextEdit, QVBoxLayout, QWidget
+from evomachine.config import gui_log_handler
 
 
 class ApplicationLogPanel(QWidget):
@@ -16,6 +17,7 @@ class ApplicationLogPanel(QWidget):
             raise ValueError("ApplicationLogPanel history_limit must be a positive integer.")
         self.controller = controller
         self.latest_sequence = 0
+        self._local_sequence = 0
         self._request_pending = False
 
         self.log_view = QPlainTextEdit()
@@ -38,6 +40,9 @@ class ApplicationLogPanel(QWidget):
         self.refresh()
 
     def refresh(self) -> None:
+        for record in gui_log_handler.records_after(self._local_sequence):
+            self.log_view.appendHtml(self._render_record(record))
+            self._local_sequence = int(record["sequence"])
         if self._request_pending:
             return
         self._request_pending = True

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 from PyQt5.QtCore import QSignalBlocker, QTimer
 from PyQt5.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox,
@@ -9,7 +11,8 @@ from PyQt5.QtWidgets import (
 )
 
 from evomachine.gui.panels.config_dialog import ConfigDialog, ConfigFieldSpec
-from evomachine.gui.panels.focus_settings import ReferenceSettingsDialog
+from evomachine.gui.panels.focus_settings import FocusImagingDialog, ReferenceSettingsDialog
+from evomachine.gui.protocol import GuiCommandType
 from evomachine.gui.panels.reference_focus import FocusCurves
 
 
@@ -78,6 +81,8 @@ class SoftwareFocusPanel(QGroupBox):
         self.reference_curve_available = False
         self.reference_needs_calibration = False
         self._latest_config = {}
+        self.has_latest_stack = False
+        self.other_operation_running = False
         self._camera_shape = (3200, 3200)
         self.status_label = QLabel("Run Initialise Devices before using software focus controls.")
         self.result_label = QLabel("result: -")
@@ -98,9 +103,13 @@ class SoftwareFocusPanel(QGroupBox):
         self.clear_button = QPushButton("Clear Reference")
         self.cancel_button = QPushButton("Cancel")
         self.curves = FocusCurves()
-        form = QFormLayout()
-        form.addRow("Focus method", self.selection_combo)
-        form.addRow("Scoring method", self.scoring_combo)
+        self.maximum_curve = FocusCurves(show_match=False)
+        self.show_stack_button = QPushButton("Show Latest Z Stack")
+        form = QGridLayout()
+        form.addWidget(QLabel("Method"), 0, 0)
+        form.addWidget(QLabel("Scoring Method"), 0, 1)
+        form.addWidget(self.selection_combo, 1, 0)
+        form.addWidget(self.scoring_combo, 1, 1)
         configs = QGridLayout()
         config_buttons = (
             self.configure_selection_button,
@@ -129,7 +138,12 @@ class SoftwareFocusPanel(QGroupBox):
         layout.addWidget(self.result_label)
         layout.addLayout(actions)
         layout.addWidget(self.refresh_button)
+        layout.addWidget(self.show_stack_button)
         layout.addWidget(self.curves)
+        layout.addWidget(self.maximum_curve)
+        self.curves.hide()
+        self.maximum_curve.update_curves({"maximum_scan": None})
+        self.show_stack_button.clicked.connect(controller.show_latest_software_focus_stack)
         self.operation_poll_timer = QTimer(self)
         self.operation_poll_timer.setInterval(250)
         self.operation_poll_timer.timeout.connect(controller.refresh_software_focus_operation)
@@ -150,7 +164,7 @@ class SoftwareFocusPanel(QGroupBox):
         controller.lifecycle_status_received.connect(self.update_lifecycle_status)
         controller.strategy_status_received.connect(self.update_strategy_status)
         controller.operation_status_received.connect(self.update_operation_status)
-        controller.response_error.connect(self._show_error)
+        controller.request_error.connect(self._request_error)
         self._sync_controls_enabled()
 
     def _run(self, action: str) -> None:
@@ -259,34 +273,10 @@ class SoftwareFocusPanel(QGroupBox):
             self.controller.configure_software_focus({"scoring_config": values})
 
     def _configure_imaging(self) -> None:
-        """Configure the first focus frame and shared save/normalise settings."""
-        frames = self._latest_config.get("focus_frames") or [{}]
-        acquisition = self._latest_config.get("acquisition_settings") or {}
-        dialog = ConfigDialog(
-            title="Focus Imaging Configuration",
-            fields=[
-                ConfigFieldSpec(
-                    "Exposure (ms)", "exposure", frames[0].get("exposure", 200),
-                    kind="float", minimum=0.01,
-                ),
-                ConfigFieldSpec(
-                    "Save focus stacks", "save", acquisition.get("save", False),
-                    kind="bool",
-                ),
-                ConfigFieldSpec(
-                    "Normalise images", "normalise",
-                    acquisition.get("normalise", False), kind="bool",
-                ),
-            ],
-            parent=self,
-        )
+        """Edit all focus frames without collapsing multi-image configurations."""
+        dialog = FocusImagingDialog(self._latest_config, self)
         if dialog.exec_() == QDialog.Accepted:
-            values = dialog.values()
-            frame = dict(frames[0], exposure=values.pop("exposure"))
-            self.controller.configure_software_focus({
-                "focus_frames": [frame],
-                "acquisition_settings": dict(acquisition, **values),
-            })
+            self.controller.configure_software_focus(dialog.values())
 
     def _configure_crop(self) -> None:
         """Edit zero or one crop; applying replaces any Python-configured list."""
@@ -307,6 +297,7 @@ class SoftwareFocusPanel(QGroupBox):
     def update_status(self, payload: dict) -> None:
         """Apply an authoritative unified focus response."""
         self._latest_config = dict(payload.get("config") or {})
+        self.has_latest_stack = bool(payload.get("has_latest_stack"))
         config = self._latest_config
         self.reference_accepted = bool(payload.get("accepted"))
         self.reference_curve_available = payload.get("curve") is not None
@@ -331,7 +322,9 @@ class SoftwareFocusPanel(QGroupBox):
         self.result_label.setText("result: -" if status is None else f"result: {status}")
         reference = config.get("selection_type") == "REFERENCE_PROFILE"
         self.curves.setVisible(reference)
+        self.maximum_curve.setVisible(not reference)
         self.curves.update_curves(payload)
+        self.maximum_curve.update_curves({"maximum_scan": (result or {}).get("scan")})
         self.status_label.setText(
             payload.get("message") or "Software focus configuration loaded."
         )
@@ -339,16 +332,22 @@ class SoftwareFocusPanel(QGroupBox):
 
     def update_operation_status(self, operation: dict) -> None:
         """Update busy state from the shared operation."""
+        self.other_operation_running = (
+            operation.get("kind") != "software_focus" and operation.get("state") == "running"
+        )
         if operation.get("kind") != "software_focus":
+            self._sync_controls_enabled()
             return
         self.focus_running = operation.get("state") == "running"
         if not self.focus_running:
             self.operation_poll_timer.stop()
+            if operation.get("state") in {"failed", "cancelled"}:
+                self.controller.refresh_software_focus()
         self._sync_controls_enabled()
 
     def update_lifecycle_status(self, payload: dict) -> None:
         """Update device lifecycle gating."""
-        self.devices_initialised = bool(payload.get("devices_initialised")) and not payload.get(
+        self.devices_initialised = hardware_available(payload, "software_focus") and not payload.get(
             "shutdown"
         )
         self._sync_controls_enabled()
@@ -360,7 +359,8 @@ class SoftwareFocusPanel(QGroupBox):
 
     def _sync_controls_enabled(self) -> None:
         """Apply lifecycle and method-specific control gating."""
-        editable = self.devices_initialised and not self.strategy_running and not self.focus_running
+        editable = (self.devices_initialised and not self.strategy_running
+                    and not self.focus_running and not self.other_operation_running)
         reference = self.selection_combo.currentText() == "REFERENCE_PROFILE"
         editable_widgets = (
             self.selection_combo,
@@ -387,8 +387,14 @@ class SoftwareFocusPanel(QGroupBox):
             editable and reference and (self.reference_curve_available or self.reference_accepted)
         )
         self.cancel_button.setEnabled(self.focus_running)
+        self.show_stack_button.setEnabled(self.has_latest_stack)
 
-    def _show_error(self, error: str) -> None:
-        """Show focus-related request errors."""
-        if "focus" in error.lower():
-            self.status_label.setText(error)
+    def _request_error(self, command, error: str) -> None:
+        """Only focus requests may change the focus panel's operation state."""
+        if not getattr(command, "value", str(command)).startswith("software_focus."):
+            return
+        if command == GuiCommandType.SOFTWARE_FOCUS_RUN:
+            self.focus_running = False
+            self.operation_poll_timer.stop()
+            self._sync_controls_enabled()
+        self.status_label.setText(error)

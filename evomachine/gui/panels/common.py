@@ -72,3 +72,11 @@ class DisabledPanelShell(QGroupBox):
             layout.addWidget(button)
         layout.addWidget(muted_label(note))
         self.setLayout(layout)
+
+
+def hardware_available(payload: dict, role: str) -> bool:
+    """Resolve operation-specific readiness from a lifecycle snapshot."""
+    initialisation = payload.get("initialisation") or {}
+    if payload.get("shutdown") or initialisation.get("state") == "running":
+        return False
+    return bool(payload.get("operation_availability", {}).get(role, payload.get("devices_initialised", False)))

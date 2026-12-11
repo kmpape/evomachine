@@ -111,7 +111,6 @@ class TigerStage(Stage):
                 f"received {type(peripheral_ctrl)}."
         )
         self.peripheral_ctrl: TigerPeripheralController = peripheral_ctrl
-        self.tiger = self.peripheral_ctrl.tiger
         super().__init__(
             name=name,
             fov_step_size=fov_step_size,
@@ -120,6 +119,11 @@ class TigerStage(Stage):
             check_initialised=check_initialised,
             check_alive=check_alive,
         )
+
+    @property
+    def tiger(self):
+        """Always use the current connection, including after recovery."""
+        return self.peripheral_ctrl.tiger
 
     @staticmethod
     def _coordinate_from_tiger_dict(coordinates: dict[str, float | int]) -> Coordinate:

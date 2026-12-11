@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 from PyQt5.QtWidgets import (
     QButtonGroup,
     QGridLayout,
@@ -99,7 +101,7 @@ class FilterWheelPanel(QWidget):
         self.controller.filter_wheel_status_received.connect(self.update_status)
         self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
         self.controller.strategy_status_received.connect(self.update_strategy_status)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
         self._sync_controls_enabled()
 
     def _set_filter_wheel(self, filter_name: str) -> None:
@@ -144,7 +146,7 @@ class FilterWheelPanel(QWidget):
         self._sync_controls_enabled()
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self.devices_initialised = hardware_available(payload, "filter_wheel")
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()
@@ -199,7 +201,9 @@ class FilterWheelPanel(QWidget):
             button.setEnabled(manual_controls_enabled)
         self.configure_button.setEnabled(manual_controls_enabled)
 
-    def _show_error(self, error: str) -> None:
+    def _request_error(self, command, error: str) -> None:
+        if not getattr(command, "value", str(command)).startswith("filter_wheel."):
+            return
         if "filter wheel" in error.lower() or self.status_label.text().startswith(
             "Setting filter wheel"
         ):

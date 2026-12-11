@@ -30,7 +30,7 @@ from evomachine.types import FilterWheelType, LEDType
 
 
 METRICS = {
-    "SQUARED_GRAD_AVG": {"threshold": 0.0},
+    "SQUARED_GRAD_AVG": {"threshold": None},
     "LAPLACIAN_VAR": {},
     "STEEL": {"rowshift": 1, "colshift": 1, "normalise": True},
     "BANDPASS_FFT": {
@@ -84,7 +84,28 @@ class MetricEditor(QWidget):
                 if config.get("scoring_type") == name
                 else {}
             )
-            fields = [_field(key, value) for key, value in values.items() if key != "saturation"]
+            fields = [
+                _field(key, value)
+                for key, value in values.items()
+                if key not in {"threshold", "saturation"}
+            ]
+            if name == "SQUARED_GRAD_AVG":
+                fields += [
+                    F(
+                        "Use default threshold",
+                        "use_default_threshold",
+                        values["threshold"] is None,
+                        kind="bool",
+                    ),
+                    F(
+                        "Threshold",
+                        "threshold",
+                        0.0 if values["threshold"] is None else values["threshold"],
+                        kind="float",
+                        enabled_when_key="use_default_threshold",
+                        enabled_when_value=False,
+                    ),
+                ]
             if name == "BANDPASS_FFT":
                 fields += [
                     F(
@@ -116,6 +137,9 @@ class MetricEditor(QWidget):
         """Return a serialized typed scoring pair."""
         name = self.algorithm.currentText()
         kwargs = self.forms[name].values()
+        if name == "SQUARED_GRAD_AVG":
+            if kwargs.pop("use_default_threshold"):
+                kwargs["threshold"] = None
         if name == "BANDPASS_FFT":
             if kwargs.pop("no_saturation"):
                 kwargs["saturation"] = None
@@ -196,6 +220,59 @@ class AcquisitionEditor(ConfigForm):
         """Create controls using acquisition defaults plus optional overrides."""
         values = dict(FrameAcquisitionSettings().__dict__) | (config or {})
         super().__init__([_field(key, value) for key, value in values.items()])
+
+
+class FocusImagingDialog(QDialog):
+    """Edit all images acquired at each Z and their shared acquisition settings."""
+
+    def __init__(self, config, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Focus Imaging Configuration")
+        self.frames = QTabWidget()
+        for frame in config.get("focus_frames") or [None]:
+            self.add_frame(frame)
+        body = QWidget()
+        contents = QVBoxLayout(body)
+        _group(contents, "Images captured at each Z", self.frames)
+        actions = QHBoxLayout()
+        self.add_button = QPushButton("Add image")
+        self.remove_button = QPushButton("Remove image")
+        self.add_button.clicked.connect(lambda: self.add_frame())
+        self.remove_button.clicked.connect(self.remove_frame)
+        actions.addWidget(self.add_button)
+        actions.addWidget(self.remove_button)
+        contents.addLayout(actions)
+        self.acquisition = _group(
+            contents, "Acquisition", AcquisitionEditor(config.get("acquisition_settings"))
+        )
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(body)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addWidget(scroll)
+        layout.addWidget(buttons)
+        self.resize(560, 700)
+
+    def add_frame(self, config=None):
+        self.frames.addTab(FrameEditor(config), f"Image {self.frames.count() + 1}")
+
+    def remove_frame(self):
+        if self.frames.count() <= 1:
+            return
+        widget = self.frames.currentWidget()
+        self.frames.removeTab(self.frames.currentIndex())
+        widget.deleteLater()
+        for index in range(self.frames.count()):
+            self.frames.setTabText(index, f"Image {index + 1}")
+
+    def values(self):
+        return {
+            "focus_frames": [self.frames.widget(i).values() for i in range(self.frames.count())],
+            "acquisition_settings": self.acquisition.values(),
+        }
 
 
 class SoftwareEditor(QWidget):

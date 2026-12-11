@@ -43,6 +43,11 @@ class EvoMachineControlsDock(QWidget):
         super().__init__()
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.viewer = napari_viewer
+        if self.viewer is not None:
+            from evomachine.gui.error_logging import install_gui_error_logging
+
+            disconnect_logging = install_gui_error_logging()
+            self.destroyed.connect(lambda: disconnect_logging())
         self.controller = EvoMachineGuiController()
         application = QApplication.instance()
         if application is not None:
@@ -118,19 +123,27 @@ class EvoMachineControlsDock(QWidget):
         """Build device panels as independently scrollable tabs.
 
         Returns:
-            Device tabs ordered by stage, LEDs, camera, DMD, and filter wheel.
+            Device tabs ordered by stage, LEDs/filter wheel, camera, and DMD.
         """
         tabs = QTabWidget()
         device_panels = (
             ("Stage", StagePanel(controller=self.controller)),
-            ("LEDs", LedManagerPanel(controller=self.controller)),
+            ("LEDs/FW", self._build_leds_filter_wheel_tab()),
             ("Camera", CameraPanel(controller=self.controller)),
             ("DMD", DmdPanel(controller=self.controller)),
-            ("Filter Wheel", FilterWheelPanel(controller=self.controller)),
         )
         for title, panel in device_panels:
             tabs.addTab(self._scrollable_tab(panel), title)
         return tabs
+
+    def _build_leds_filter_wheel_tab(self) -> QWidget:
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.addWidget(LedManagerPanel(controller=self.controller))
+        layout.addWidget(QLabel("Filter Wheel"))
+        layout.addWidget(FilterWheelPanel(controller=self.controller))
+        layout.addStretch(1)
+        return widget
 
     def _review_reference(self, payload):
         review = payload.get("review")

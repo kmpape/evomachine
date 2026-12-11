@@ -11,14 +11,11 @@ import threading
 import pytest
 
 from evomachine.gui.facade import AutomatonGuiFacade
-from evomachine.gui.focus import reference_payload, software_payload
+from evomachine.gui.focus import reference_payload
 from evomachine.gui.protocol import GuiCommandType, GuiRequest
 from evomachine.gui.request_map import gui_focus_navigator_config_from_payload
 from evomachine.softwarefocus import (
-    MaximumFocusSelectionConfig,
     ReferenceFocusSelectionConfig,
-    SoftwareFocus,
-    SquaredGradientScoringConfig,
 )
 from evomachine.types import FocusMode, FocusScoringType, FocusSelectionType
 from tests import test_referencefocus as focus_fakes
@@ -311,3 +308,84 @@ def test_mode_editor_retains_values_and_manual_status_does_not_rewrite_strategy(
     assert panel._fov_payload()[0]["z"] == 120.25
     dialog.close()
     panel.close()
+
+
+def test_manual_maximum_default_and_defaults_read_preserve_explicit_mode(facade):
+    manual = facade.gui_software_focus()
+    assert manual.config.selection[0] is FocusSelectionType.MAXIMUM
+    _request(facade, GuiCommandType.FOCUS_DEFAULTS)
+    assert manual.config.selection[0] is FocusSelectionType.MAXIMUM
+    _request(facade, GuiCommandType.SOFTWARE_FOCUS_CONFIGURE, config={
+        "selection_type": "REFERENCE_PROFILE", "selection_config": {},
+    })
+    _request(facade, GuiCommandType.FOCUS_DEFAULTS)
+    assert manual.config.selection[0] is FocusSelectionType.REFERENCE_PROFILE
+
+
+def test_manual_imaging_round_trip_keeps_multiple_leds_and_frames(facade):
+    frames = [
+        {"exposure": 10.0, "filter_wheel": None,
+         "leds": {"LED_450_NM": 12.5, "LED_515_NM": 20.0}},
+        {"exposure": None, "filter_wheel": "FILTER_527nm", "leds": None},
+    ]
+    status = _request(facade, GuiCommandType.SOFTWARE_FOCUS_CONFIGURE, config={
+        "focus_frames": frames, "acquisition_settings": {"illuminate_dmd": False},
+    })["software_focus"]
+    assert status["config"]["focus_frames"] == frames
+    assert not status["config"]["acquisition_settings"]["illuminate_dmd"]
+
+
+def test_latest_focus_stack_is_on_demand_repeatable_and_replaced(facade, monkeypatch, tmp_path):
+    import numpy as np
+    from evomachine.gui.image_payloads import (
+        IMAGE_TRANSPORT_DIR_ENV, stack_from_preview_payload,
+    )
+
+    monkeypatch.setenv(IMAGE_TRANSPORT_DIR_ENV, str(tmp_path))
+    assert not _request(facade, GuiCommandType.SOFTWARE_FOCUS_STATUS)["software_focus"]["has_latest_stack"]
+    facade.focus_state.reference()
+    _request(facade, GuiCommandType.SOFTWARE_FOCUS_RUN, action="calibrate")
+    assert facade.gui_operations.wait_for_completion("software_focus", 3)
+    scan = facade.gui_software_focus().calibration_scan
+    first = facade.focus_state.stack_snapshot()
+    assert first.array is scan.display_stack
+    assert _request(facade, GuiCommandType.SOFTWARE_FOCUS_STATUS)["software_focus"]["has_latest_stack"]
+    paths = []
+    for _ in range(2):
+        frame = _request(facade, GuiCommandType.SOFTWARE_FOCUS_LATEST_STACK,
+                         image_transport="temp_tiff")["frame"]
+        paths.append(frame["stack_preview"]["path"])
+        assert frame["z_positions"] == scan.z_coordinates.tolist()
+        assert np.array_equal(stack_from_preview_payload(frame["stack_preview"]), first.array)
+    assert paths[0] != paths[1]
+    _request(facade, GuiCommandType.SOFTWARE_FOCUS_CONFIGURE, config={
+        "selection_type": "MAXIMUM", "selection_config": {"rel_range": 10, "step_size": 5},
+    })
+    _request(facade, GuiCommandType.SOFTWARE_FOCUS_RUN)
+    assert facade.gui_operations.wait_for_completion("software_focus", 3)
+    operation = facade.gui_operations.status("software_focus")
+    assert operation["state"] == "completed", operation["error"]
+    second = facade.focus_state.stack_snapshot()
+    assert second is not first
+    summary = operation["result"]["software_focus"]["last_result"]
+    assert len(summary["scan"]["z"]) == len(second.z_coordinates)
+    assert len(summary["scan"]["scores"]) == len(second.z_coordinates)
+    assert "stack_preview" not in operation["result"]["software_focus"]
+    # Cancellation without a completed scan retains the previous inspection data.
+    monkeypatch.setattr(facade.gui_software_focus(), "run", lambda **_: SimpleNamespace(scans=()))
+    _request(facade, GuiCommandType.SOFTWARE_FOCUS_RUN)
+    assert facade.gui_operations.wait_for_completion("software_focus", 3)
+    assert facade.focus_state.stack_snapshot() is second
+
+
+def test_failed_calibration_fit_still_retains_completed_stack(facade, monkeypatch):
+    focus = facade.focus_state.reference()
+
+    def fail_fit(*_, **__):
+        raise ValueError("Flat reference curve")
+
+    monkeypatch.setattr(focus, "_fit_reference_profile", fail_fit)
+    _request(facade, GuiCommandType.SOFTWARE_FOCUS_RUN, action="calibrate")
+    assert facade.gui_operations.wait_for_completion("software_focus", 3)
+    assert facade.gui_operations.status("software_focus")["state"] == "failed"
+    assert facade.focus_state.stack_snapshot().array is focus.calibration_scan.display_stack

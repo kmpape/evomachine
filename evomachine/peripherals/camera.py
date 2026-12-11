@@ -342,18 +342,22 @@ class Camera(Peripheral):
             logger.debug("Camera.initialise: %s already initialised; skipping.", self.name)
             return
         logger.debug("Camera.initialise: initialising %s with force=%s.", self.name, force)
-        self._is_initialised = self._initialise(force=force)
-        if self._check_initialised and not self._is_initialised:
-            logger.warning("Camera.initialise: %s failed to initialise.", self.name)
-            raise RuntimeError("Camera.initialise: camera failed to initialise.")
-        self._is_alive = self._check_is_alive()
-        if self._check_alive and not self._is_alive:
-            logger.warning("Camera.initialise: %s is not alive after initialisation.", self.name)
-            raise RuntimeError("Camera.initialise: camera is not alive after initialisation.")
-        self.set_exposure(self.default_exposure_time)
-        if self.readout_mode is not None:
-            self.set_readout_mode(self.readout_mode)
-        logger.debug("Camera.initialise: %s initialised.", self.name)
+        try:
+            self._is_initialised = self._initialise(force=force)
+            if self._check_initialised and not self._is_initialised:
+                logger.warning("Camera.initialise: %s failed to initialise.", self.name)
+                raise RuntimeError("Camera.initialise: camera failed to initialise.")
+            self._is_alive = self._check_is_alive()
+            if self._check_alive and not self._is_alive:
+                logger.warning("Camera.initialise: %s is not alive after initialisation.", self.name)
+                raise RuntimeError("Camera.initialise: camera is not alive after initialisation.")
+            self.set_exposure(self.default_exposure_time)
+            if self.readout_mode is not None:
+                self.set_readout_mode(self.readout_mode)
+            logger.debug("Camera.initialise: %s initialised.", self.name)
+        except Exception:
+            self._is_initialised = self._is_alive = False
+            raise
 
     def finalise(self, force: bool = False) -> None:
         """
@@ -670,8 +674,14 @@ class CameraFactory:
 
         if config.binding == BindingType.MMC:
             from evomachine.bindings.mmc.camera import MMCCamera
+            from evomachine.bindings.mmc.peripheralcontroller import MMCPeripheralController
+
+            peripheral_ctrl = get_peripheral_controller(
+                peripheral_controllers, MMCPeripheralController, "CameraFactory.create",
+            )
 
             camera = MMCCamera(
+                peripheral_ctrl=peripheral_ctrl,
                 image=config.image,
                 name=config.name or MMCCamera.DEFAULT_NAME,
                 default_exposure_time=config.default_exposure_time,
@@ -685,8 +695,14 @@ class CameraFactory:
 
         if config.binding == BindingType.PVCAM:
             from evomachine.bindings.pvcam.camera import PVCAMCamera
+            from evomachine.bindings.pvcam.peripheralcontroller import PVCAMPeripheralController
+
+            peripheral_ctrl = get_peripheral_controller(
+                peripheral_controllers, PVCAMPeripheralController, "CameraFactory.create",
+            )
 
             camera = PVCAMCamera(
+                peripheral_ctrl=peripheral_ctrl,
                 image=config.image,
                 name=config.name or PVCAMCamera.DEFAULT_NAME,
                 default_exposure_time=config.default_exposure_time,

@@ -12,7 +12,10 @@ from evomachine.bindings.asitiger.card_addresses import (
     CARD_ADDRESS_FILTER_WHEEL,
     CARD_ADDRESS_LED,
 )
-from evomachine.config import configure_binding_loggers
+from evomachine.config import configure_binding_loggers, get_logger
+
+
+logger = get_logger(name=__name__)
 
 
 class TigerPeripheralController(SerialPeripheralController):
@@ -22,6 +25,8 @@ class TigerPeripheralController(SerialPeripheralController):
     Device bindings should receive this controller and access the shared Tiger
     connection through the tiger attribute.
     """
+
+    _backend_attribute = "tiger"
 
     DEFAULT_NAME = "ASI Tiger Peripheral Controller"
     DEFAULT_HWID = "10C4:EA60"
@@ -127,9 +132,12 @@ class TigerPeripheralController(SerialPeripheralController):
         return self.tiger
 
     def _initialise(self, force: bool = False) -> bool:
+        self._ensure_connection()
         return self._check_is_alive()
 
     def _check_is_alive(self) -> bool:
+        if self.tiger is None:
+            return False
         serial_connection = getattr(getattr(self.tiger, "connection", None), "connection", None)
         original_timeout = getattr(serial_connection, "timeout", None)
         timeout_is_configurable = serial_connection is not None and hasattr(serial_connection, "timeout")
@@ -138,11 +146,18 @@ class TigerPeripheralController(SerialPeripheralController):
                 serial_connection.timeout = self.health_check_timeout_s
             self.tiger.status()
             return True
-        except Exception:
+        except TimeoutError:
+            raise
+        except Exception as error:
+            self._last_timeout_error = None
+            self.last_error = f"{type(error).__name__}: {error}"
+            logger.exception("ASI Tiger health check failed during status query.")
             return False
         finally:
             if timeout_is_configurable:
                 serial_connection.timeout = original_timeout
 
     def _stop(self) -> None:
+        if self.tiger is None:
+            return
         self.tiger.halt()

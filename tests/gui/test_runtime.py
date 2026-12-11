@@ -97,3 +97,23 @@ def test_serial_port_lookup_reports_missing_port() -> None:
 
     with pytest.raises(RuntimeError, match="No ASI Tiger serial port"):
         _find_serial_port_by_hwid_fragment("10C4:EA60", "ASI Tiger", ports)
+
+
+def test_hardware_runtime_defers_discovery_and_includes_camera_controller(monkeypatch):
+    from evomachine.gui.runtime import build_hardware_automaton
+    from evomachine.gui.facade import AutomatonGuiFacade
+    from evomachine.bindings.mmc.peripheralcontroller import MMCPeripheralController
+
+    def forbidden_discovery(*args, **kwargs):
+        raise AssertionError("Hardware discovery must wait until initialization")
+
+    monkeypatch.setattr("evomachine.com_ports.get_port", forbidden_discovery)
+    automaton = build_hardware_automaton(HardwareGuiRuntimeSettings(use_dmd=False, use_kwr103=False))
+    facade = AutomatonGuiFacade(automaton)
+    camera_controller = automaton.acq_mngr.camera.peripheral_ctrl
+    assert isinstance(camera_controller, MMCPeripheralController)
+    assert not camera_controller.is_initialised()
+    assert camera_controller.core is None
+    names = [entry["controller"].name for entry in facade._gui_controller_entries()]
+    assert "Micro-Manager Peripheral Controller" in names
+    assert len(names) == 3

@@ -76,6 +76,7 @@ class FakeWheelEvent:
 
 
 class FakeController(QObject):
+    controller_status_received = pyqtSignal(dict)
     stage_coordinates_received = pyqtSignal(dict)
     stage_status_received = pyqtSignal(dict)
     camera_status_received = pyqtSignal(dict)
@@ -132,6 +133,9 @@ class FakeController(QObject):
     def refresh_focus_defaults(self):
         pass
 
+    def show_latest_software_focus_stack(self):
+        self.calls.append(("show_latest_software_focus_stack",))
+
     def refresh_reference_focus(self):
         pass
 
@@ -185,6 +189,12 @@ class FakeController(QObject):
 
     def return_stage_to_origin(self):
         self.calls.append(("return_stage_to_origin",))
+
+    def zero_stage_coordinates(self):
+        self.calls.append(("zero_stage_coordinates",))
+
+    def refresh_cached_controller_status(self):
+        self.calls.append(("refresh_cached_controller_status",))
 
     def refresh_camera(self):
         self.calls.append(("refresh_camera",))
@@ -490,10 +500,9 @@ def test_controls_dock_keeps_main_controls_beside_workflow_tabs(monkeypatch) -> 
     assert dock.main_controls.title() == "Device Controls"
     assert [dock.device_tabs.tabText(index) for index in range(dock.device_tabs.count())] == [
         "Stage",
-        "LEDs",
+        "LEDs/FW",
         "Camera",
         "DMD",
-        "Filter Wheel",
     ]
     assert [dock.workflow_tabs.tabText(index) for index in range(dock.workflow_tabs.count())] == [
         "Acquisition",
@@ -501,6 +510,10 @@ def test_controls_dock_keeps_main_controls_beside_workflow_tabs(monkeypatch) -> 
         "Focus",
     ]
     assert seen_controllers == [dock.controller] * 8
+    combined = dock.device_tabs.widget(1).widget()
+    assert isinstance(combined.layout().itemAt(0).widget(), StubDevicePanel)
+    assert combined.layout().itemAt(1).widget().text() == "Filter Wheel"
+    assert isinstance(combined.layout().itemAt(2).widget(), StubDevicePanel)
 
 
 def test_controller_status_is_flat_and_uses_one_refresh_action() -> None:
@@ -520,6 +533,9 @@ def test_controller_status_is_flat_and_uses_one_refresh_action() -> None:
 
         def ping(self) -> None:
             self.calls.append("ping")
+
+        def refresh_cached_controller_status(self) -> None:
+            self.calls.append("cached_status")
 
         def initialise_devices(self) -> None:
             self.calls.append("initialise")
@@ -546,7 +562,8 @@ def test_controller_status_is_flat_and_uses_one_refresh_action() -> None:
     panel.refresh_button.click()
     assert controller.calls == ["ping"]
     panel.refresh_timer.timeout.emit()
-    assert controller.calls == ["ping", "ping"]
+    assert controller.calls == ["ping", "cached_status"]
+    assert panel.refresh_timer.interval() == 1000
     controller.lifecycle_status_received.emit({
         "devices_initialised": True,
         "strategy_active": True,
@@ -934,6 +951,26 @@ def test_stage_panel_sends_return_to_origin_request() -> None:
     panel.origin_button.click()
 
     assert controller.calls == [("return_stage_to_origin",)]
+
+
+def test_stage_panel_zero_button_is_above_configure_and_disabled_during_movement() -> None:
+    _app()
+    controller = FakeController()
+    panel = StagePanel(controller=controller)
+    assert not panel.zero_button.isEnabled()
+    panel.update_lifecycle_status({"devices_initialised": True})
+    panel.zero_button.click()
+    assert controller.calls == [("zero_stage_coordinates",)]
+    buttons = panel.zero_button.parentWidget().layout().itemAt(6).layout()
+    assert buttons.itemAtPosition(1, 0).widget() is panel.zero_button
+    assert buttons.itemAtPosition(2, 0).widget() is panel.configure_button
+    panel.update_strategy_status({"running": True})
+    assert not panel.zero_button.isEnabled()
+    panel.update_strategy_status({"running": False})
+    panel.update_operation_status({"kind": "stage_movement", "state": "running"})
+    assert not panel.zero_button.isEnabled()
+    panel.update_operation_status({"kind": "stage_movement", "state": "completed"})
+    assert panel.zero_button.isEnabled()
 
 
 def test_stage_panel_sends_camera_fov_move_request() -> None:
@@ -1649,6 +1686,53 @@ def test_led_panel_toggles_one_led_off() -> None:
     ]
 
 
+def test_led_panel_applies_backend_cleanup_without_sending_commands() -> None:
+    _app()
+    controller = FakeController()
+    panel = LedManagerPanel(controller=controller)
+    panel.update_lifecycle_status({"devices_initialised": True})
+    panel.update_leds(["LED_450_NM"])
+    controller.led_state_received.emit({"led": "LED_450_NM", "is_on": True, "brightness": 12})
+    assert panel.led_buttons[LEDType.LED_450_NM].isChecked()
+    panel.update_lifecycle_status({"devices_initialised": False})
+    assert not panel.led_buttons[LEDType.LED_450_NM].isEnabled()
+    assert panel.led_buttons[LEDType.LED_450_NM].isChecked()
+    controller.led_state_received.emit({"led": "LED_450_NM", "is_on": False, "brightness": 0})
+    assert not panel.led_buttons[LEDType.LED_450_NM].isChecked()
+    assert not controller.calls
+
+
+def test_led_panel_restores_confirmed_selection_after_failed_request() -> None:
+    _app()
+    controller = FakeController()
+    panel = LedManagerPanel(controller=controller)
+    panel.update_lifecycle_status({"devices_initialised": True})
+    panel.update_leds(["LED_450_NM"])
+    button = panel.led_buttons[LEDType.LED_450_NM]
+    panel.update_state({"led": "LED_450_NM", "is_on": False, "brightness": 0})
+    button.click()
+    controller.request_error.emit(GuiCommandType.LED_SET, "LED unavailable")
+    assert not button.isChecked()
+    panel.update_state({"led": "LED_450_NM", "is_on": True, "brightness": 12})
+    button.click()
+    controller.request_error.emit(GuiCommandType.LED_DISABLE, "LED unavailable")
+    assert button.isChecked()
+    assert len(controller.calls) == 2
+
+
+def test_cached_autofocus_unlock_updates_controls_without_queries() -> None:
+    _app()
+    controller = FakeController()
+    panel = AutofocusPanel(controller=controller)
+    stage = StagePanel(controller=controller)
+    controller.autofocus_status_received.emit({"cached": True, "is_locked": True})
+    assert panel.autofocus_locked and stage.autofocus_locked
+    controller.autofocus_status_received.emit({"cached": True, "is_locked": False})
+    assert not panel.autofocus_locked and not stage.autofocus_locked
+    assert panel.locked_label.text() == "locked: False"
+    assert not controller.calls
+
+
 def test_led_panel_refreshes_timed_state_after_stop_time(monkeypatch) -> None:
     _app()
     controller = FakeController()
@@ -1741,7 +1825,8 @@ def test_dmd_panel_loads_previews_and_displays_custom_pattern(monkeypatch) -> No
     assert controller.calls[-1] == ("display_loaded_dmd_pattern",)
 
     panel.status_label.setText("Loading custom DMD pattern invalid.png.")
-    panel._show_error("RuntimeError: img_to_dmd_array: no calibration data provided.")
+    panel._request_error(GuiCommandType.DMD_LOAD_PATTERN,
+                         "RuntimeError: img_to_dmd_array: no calibration data provided.")
     assert not panel.display_custom_pattern_button.isEnabled()
     assert panel.custom_pattern_space_label.text() == "coordinates: load failed"
 
@@ -2675,3 +2760,40 @@ def test_startup_autostrat_dialog_sends_session_configuration(
         "https://robin-office-2.tail32bb7.ts.net/v1",
         "robin-office-2",
     )]
+
+
+def test_partial_readiness_enables_independent_controls():
+    _app()
+    controller = FakeController()
+    camera = CameraPanel(controller=controller)
+    stage = StagePanel(controller=controller)
+    payload = {"devices_initialised": False,
+               "operation_availability": {"camera": False, "stage": True, "acquisition": False}}
+    camera.update_lifecycle_status(payload)
+    stage.update_lifecycle_status(payload)
+    assert not camera.configure_button.isEnabled()
+    assert stage.move_button.isEnabled()
+    payload["initialisation"] = {"state": "running"}
+    stage.update_lifecycle_status(payload)
+    assert not stage.move_button.isEnabled()
+
+
+def test_controller_names_are_compact_and_retry_label_is_permanent():
+    _app()
+    dock = PeripheralControllerStatusDock(controller=FakeController())
+    panel = dock.controller_status_panel
+    assert panel.initialise_button.text() == "(Re)initialise"
+    panel.update_status({"controllers": [{"name": "Micro-Manager Peripheral Controller",
+                         "connected": False, "error": "Bridge closed"}]})
+    labels = [label.text() for label in panel.rows_layout.itemAt(0).widget().findChildren(QLabel)]
+    assert "Micro-Manager Controller" in labels
+    assert any("Bridge closed" in text for text in labels)
+    panel.update_lifecycle_status({"initialisation": {"state": "running", "message": "Connecting"}})
+    assert not panel.initialise_button.isEnabled()
+    panel.update_lifecycle_status({"devices_initialised": False, "initialisation": {"state": "completed"},
+        "initialisation_results": [{"name": "Micro-Manager Peripheral Controller", "state": "failed", "error": "Bridge closed"}]})
+    assert panel.initialise_button.isEnabled()
+    assert panel.initialise_button.text() == "(Re)initialise"
+    assert "Initialization incomplete" in panel.status_label.text()
+    assert "Bridge closed" in panel.status_label.text()
+    panel.refresh_timer.stop()

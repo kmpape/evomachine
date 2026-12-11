@@ -13,6 +13,11 @@ import numpy as np
 import tifffile
 
 
+from evomachine.config import get_logger
+
+logger = get_logger(name=__name__)
+
+
 IMAGE_TRANSPORT_ENV = "EVOMACHINE_GUI_IMAGE_TRANSPORT"
 IMAGE_TRANSPORT_DIR_ENV = "EVOMACHINE_GUI_IMAGE_TRANSPORT_DIR"
 
@@ -166,6 +171,7 @@ def resolved_image_transport(transport: str | None = None) -> str:
             probe_path.unlink(missing_ok=True)
             return IMAGE_TRANSPORT_TEMP_TIFF
     except Exception:
+        logger.exception("Image transport probe failed; falling back to socket TIFF transport.")
         return IMAGE_TRANSPORT_SOCKET_TIFF
     return IMAGE_TRANSPORT_SOCKET_TIFF
 
@@ -242,6 +248,7 @@ def write_tiff(
     try:
         tifffile.imwrite(target, array, compression=TIFF_COMPRESSION, **kwargs)
     except Exception:
+        logger.exception("Compressed TIFF encoding failed; retrying without compression.")
         if file is not None:
             file.seek(0)
             file.truncate(0)

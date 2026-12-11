@@ -1,3 +1,4 @@
+import logging
 import time
 
 import pytest
@@ -351,6 +352,27 @@ def test_tiger_health_check_uses_bounded_serial_timeout_and_restores_it():
     assert tiger.connection.connection.timeout == 10.0
 
 
+def test_tiger_health_check_logs_original_exception(caplog, monkeypatch):
+    tiger = FakeTigerController()
+    controller = TigerPeripheralController(tiger=tiger, health_check_timeout_s=0.01)
+
+    def invalid_status():
+        raise ValueError("Unexpected Tiger status: '\\x15B'")
+
+    monkeypatch.setattr(tiger, "status", invalid_status)
+    logger = logging.getLogger("evomachine.bindings.asitiger.peripheralcontroller")
+    monkeypatch.setattr(logger, "propagate", True)
+
+    with caplog.at_level(logging.ERROR, logger=logger.name):
+        assert controller.is_alive() is False
+
+    record = next(record for record in caplog.records if record.name == logger.name)
+    assert record.getMessage() == "ASI Tiger health check failed during status query."
+    assert record.exc_info[0] is ValueError
+    assert "ValueError: Unexpected Tiger status:" in caplog.text
+    assert tiger.connection.connection.timeout == 10.0
+
+
 def test_peripheral_controller_factory_creates_virtual_controller():
     controller = PeripheralControllerFactory.create(
         PeripheralControllerConfig(binding=BindingType.VIRTUAL)
@@ -397,6 +419,8 @@ def test_peripheral_controller_factory_passes_serial_config_to_asitiger(monkeypa
 
     assert isinstance(controller, TigerPeripheralController)
     assert not controller.is_initialised()
+    assert calls == {}
+    controller._ensure_connection()
     assert calls == {
         "port": "/dev/ttyUSB0",
         "name": "Tiger",
@@ -435,6 +459,8 @@ def test_peripheral_controller_factory_passes_serial_config_to_syncboard(monkeyp
 
     assert isinstance(controller, SyncBoardPeripheralController)
     assert not controller.is_initialised()
+    assert calls == {}
+    controller._ensure_connection()
     assert calls == {
         "port": "/dev/ttyACM0",
         "name": "Sync",
@@ -462,6 +488,8 @@ def test_peripheral_controller_factory_passes_serial_config_to_kwr103(monkeypatc
 
     assert isinstance(controller, KWR103PeripheralController)
     assert not controller.is_initialised()
+    assert calls == {}
+    controller._ensure_connection()
     assert calls == {
         "port": "/dev/ttyUSB2",
         "name": "KWR",
@@ -508,9 +536,11 @@ def test_peripheral_controller_factory_accepts_default_serial_configs(monkeypatc
     kwr103_config = KWR103PeripheralController.default_config()
     kwr103_config.initialise = False
 
-    PeripheralControllerFactory.create(tiger_config)
-    PeripheralControllerFactory.create(syncboard_config)
-    PeripheralControllerFactory.create(kwr103_config)
+    controllers = [PeripheralControllerFactory.create(config)
+                   for config in (tiger_config, syncboard_config, kwr103_config)]
+    assert calls == {}
+    for controller in controllers:
+        controller._ensure_connection()
 
     assert calls["tiger"]["port"] == "/dev/tiger"
     assert calls["syncboard"]["port"] == "/dev/syncboard"
@@ -592,7 +622,7 @@ def test_syncboard_shutdown_respects_close_on_shutdown_unless_forced():
 def test_kwr103_connect_disconnect_and_query(monkeypatch):
     created_serials: list[FakeKWR103Serial] = []
 
-    def fake_serial(port: str, baudrate: int):
+    def fake_serial(port: str, baudrate: int, **options):
         serial = FakeKWR103Serial(port=port, baudrate=baudrate)
         created_serials.append(serial)
         return serial
@@ -619,7 +649,7 @@ def test_kwr103_connect_disconnect_and_query(monkeypatch):
 def test_kwr103_command_helpers_preserve_command_strings(monkeypatch):
     created_serials: list[FakeKWR103Serial] = []
 
-    def fake_serial(port: str, baudrate: int):
+    def fake_serial(port: str, baudrate: int, **options):
         serial = FakeKWR103Serial(port=port, baudrate=baudrate)
         serial.reply = b"1.2\n"
         created_serials.append(serial)
@@ -653,7 +683,7 @@ def test_kwr103_command_helpers_preserve_command_strings(monkeypatch):
 def test_kwr103_peripheral_controller_initialises_stops_and_shutdowns(monkeypatch):
     created_serials: list[FakeKWR103Serial] = []
 
-    def fake_serial(port: str, baudrate: int):
+    def fake_serial(port: str, baudrate: int, **options):
         serial = FakeKWR103Serial(port=port, baudrate=baudrate)
         created_serials.append(serial)
         return serial
@@ -668,14 +698,14 @@ def test_kwr103_peripheral_controller_initialises_stops_and_shutdowns(monkeypatc
     controller.stop()
     controller.shutdown()
 
-    assert created_serials[0].writes == [b"OUT:0\n", b"OUT:0\n", b"OUT:0\n"]
+    assert [command for command in created_serials[0].writes if command != b"*IDN?\n"] == [b"OUT:0\n", b"OUT:0\n", b"OUT:0\n"]
     assert not created_serials[0].is_open
 
 
 def test_kwr103_shutdown_respects_close_on_shutdown_unless_forced(monkeypatch):
     created_serials: list[FakeKWR103Serial] = []
 
-    def fake_serial(port: str, baudrate: int):
+    def fake_serial(port: str, baudrate: int, **options):
         serial = FakeKWR103Serial(port=port, baudrate=baudrate)
         created_serials.append(serial)
         return serial
@@ -688,10 +718,43 @@ def test_kwr103_shutdown_respects_close_on_shutdown_unless_forced(monkeypatch):
     controller.initialise()
 
     controller.shutdown()
-    assert created_serials[0].writes == [b"OUT:0\n", b"OUT:0\n"]
+    assert [command for command in created_serials[0].writes if command != b"*IDN?\n"] == [b"OUT:0\n", b"OUT:0\n"]
     assert created_serials[0].is_open
 
     controller.initialise()
     controller.shutdown(force=True)
-    assert created_serials[0].writes == [b"OUT:0\n", b"OUT:0\n", b"OUT:0\n", b"OUT:0\n"]
+    assert [command for command in created_serials[0].writes if command != b"*IDN?\n"] == [b"OUT:0\n", b"OUT:0\n", b"OUT:0\n", b"OUT:0\n"]
     assert not created_serials[0].is_open
+
+
+def test_tiger_timeout_is_reported_without_traceback_and_timeout_is_restored(caplog, monkeypatch):
+    from unittest.mock import patch
+    from asitiger.serialconnection import SerialConnection
+    from asitiger.tigercontroller import TigerController
+
+    with patch("asitiger.serialconnection.serial.Serial") as serial_class:
+        connection = SerialConnection("/dev/ttyUSB0", 115200)
+        serial_class.return_value.port = "/dev/ttyUSB0"
+        serial_class.return_value.timeout = 10.0
+        serial_class.return_value.readline.return_value = b""
+        controller = TigerPeripheralController(TigerController(connection), health_check_timeout_s=0.01)
+        logger = logging.getLogger("evomachine.peripherals.peripheralcontrollers")
+        monkeypatch.setattr(logger, "handlers", [caplog.handler])
+        monkeypatch.setattr(logger, "propagate", False)
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            for _ in range(3):
+                assert controller.is_alive() is False
+        warnings = [record for record in caplog.records if record.name == logger.name and record.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        message = warnings[0].getMessage()
+        assert controller.name in message
+        assert "health check timed out" in message
+        assert "ASI command '/'" in message
+        assert "/dev/ttyUSB0" in message and "0.01 seconds" in message
+        assert warnings[0].exc_info is None
+        assert controller.last_error.startswith("TimeoutError:")
+        assert serial_class.return_value.timeout == 10.0
+        with pytest.raises(TimeoutError, match="ASI command '/' timed out"):
+            controller.initialise()
+        assert not controller.is_initialised()
+        assert serial_class.return_value.timeout == 10.0

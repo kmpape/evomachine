@@ -19,9 +19,11 @@ class GuiCommandType(str, Enum):
     PING = "ping"
     IMAGE_TRANSPORT_PROBE = "image_transport.probe"
     INITIALISE_DEVICES = "initialise_devices"
+    INITIALISATION_STATUS = "initialisation.status"
     STOP = "stop"
     SHUTDOWN = "shutdown"
     CONTROLLER_STATUS = "controllers.status"
+    CONTROLLER_CACHED_STATUS = "controllers.cached_status"
     LOGS_RECENT = "logs.recent"
     FOV_INITIALISE = "fov.initialise"
     FOV_MOVE = "fov.move"
@@ -33,6 +35,7 @@ class GuiCommandType(str, Enum):
     STAGE_MOVE_FOV = "stage.move_fov"
     STAGE_STOP = "stage.stop"
     STAGE_RETURN_ORIGIN = "stage.return_origin"
+    STAGE_ZERO_COORDINATES = "stage.zero_coordinates"
     CAMERA_STATUS = "camera.status"
     CAMERA_SET_EXPOSURE = "camera.set_exposure"
     VIRTUAL_IMAGE_SOURCE_STATUS = "virtual_image_source.status"
@@ -75,6 +78,7 @@ class GuiCommandType(str, Enum):
     SOFTWARE_FOCUS_EDIT = "software_focus.edit"
     SOFTWARE_FOCUS_CANCEL = "software_focus.cancel"
     SOFTWARE_FOCUS_OPERATION_STATUS = "software_focus.operation_status"
+    SOFTWARE_FOCUS_LATEST_STACK = "software_focus.latest_stack"
     FOCUS_DEFAULTS = "focus.defaults"
     STRATEGY_REFERENCE_DECIDE = "strategy.reference_decide"
     STAGE_MOVEMENT_STATUS = "stage.movement_status"
@@ -104,6 +108,7 @@ MUTATING_COMMANDS = frozenset(
         GuiCommandType.STAGE_MOVE_FOV,
         GuiCommandType.STAGE_STOP,
         GuiCommandType.STAGE_RETURN_ORIGIN,
+        GuiCommandType.STAGE_ZERO_COORDINATES,
         GuiCommandType.CAMERA_SET_EXPOSURE,
         GuiCommandType.VIRTUAL_IMAGE_SOURCE_SET,
         GuiCommandType.ACQUISITION_SET_DIRECTORY,
@@ -155,6 +160,8 @@ ALWAYS_ALLOWED_MUTATING_COMMANDS = frozenset(
 # responsive while the Automaton thread is inside a long hardware command.
 RESPONSIVE_READ_COMMANDS = frozenset(
     {
+        GuiCommandType.CONTROLLER_CACHED_STATUS,
+        GuiCommandType.INITIALISATION_STATUS,
         GuiCommandType.SOFTWARE_FOCUS_STATUS,
         GuiCommandType.LOGS_RECENT,
         GuiCommandType.FOV_MOVEMENT_STATUS,
@@ -162,6 +169,7 @@ RESPONSIVE_READ_COMMANDS = frozenset(
         GuiCommandType.DMD_CALIBRATION_STATUS,
         GuiCommandType.AUTOFOCUS_CALIBRATION_STATUS,
         GuiCommandType.SOFTWARE_FOCUS_OPERATION_STATUS,
+        GuiCommandType.SOFTWARE_FOCUS_LATEST_STACK,
         GuiCommandType.STAGE_MOVEMENT_STATUS,
         GuiCommandType.STRATEGY_STATUS,
         GuiCommandType.STRATEGY_GENERATION_STATUS,

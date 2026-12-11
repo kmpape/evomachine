@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from evomachine.bindings.binding_types import BindingType
+from evomachine.bindings.mmc.peripheralcontroller import MMCPeripheralController
+from evomachine.bindings.pvcam.peripheralcontroller import PVCAMPeripheralController
 from evomachine.bindings.virtual.peripheralcontroller import VirtualPeripheralController
 from evomachine.bindings.virtual.camera import (
     VirtualImageSource,
@@ -440,6 +442,9 @@ class FakeMMCCore:
         self.exposure: float | int | None = None
         self.properties: list[tuple[str, str, str]] = []
 
+    def get_version_info(self):
+        return "fake Micro-Manager"
+
     def snap_image(self) -> None:
         """
         Record that an image was snapped.
@@ -586,6 +591,8 @@ def test_mmc_camera_factory_with_injected_core_and_studio() -> None:
     image = _image_config()
     core = FakeMMCCore(shape=image.shape)
     studio = FakeMMCStudio()
+    controller = MMCPeripheralController(core=core, studio=studio)
+    controller.initialise()
     camera = CameraFactory.create(
         CameraConfig(
             binding=BindingType.MMC,
@@ -593,8 +600,7 @@ def test_mmc_camera_factory_with_injected_core_and_studio() -> None:
             default_exposure_time=33,
             readout_mode=CameraReadoutMode.DYNAMIC_RANGE,
         ),
-        core=core,
-        studio=studio,
+        peripheral_controllers=controller,
     )
 
     camera.initialise()
@@ -672,6 +678,7 @@ class FakePVCameraDevice:
         None
         """
         self.shape = shape
+        self.speed_table_index = 0
         self.open_count = 0
         self.close_count = 0
         self.exp_mode: str | None = None
@@ -764,6 +771,8 @@ def test_pvcam_camera_factory_with_injected_pyvcam_objects() -> None:
     fake_camera = FakePVCameraDevice(shape=image.shape)
     FakePVCameraClass.fake_camera = fake_camera
 
+    controller = PVCAMPeripheralController(pvc_module=pvc_module, camera_class=FakePVCameraClass)
+    controller.initialise()
     camera = CameraFactory.create(
         CameraConfig(
             binding=BindingType.PVCAM,
@@ -771,14 +780,14 @@ def test_pvcam_camera_factory_with_injected_pyvcam_objects() -> None:
             default_exposure_time=44,
             readout_mode=CameraReadoutMode.DYNAMIC_RANGE,
         ),
-        pvc_module=pvc_module,
-        camera_class=FakePVCameraClass,
+        peripheral_controllers=controller,
         frame_timeout_ms=123,
     )
 
     camera.initialise()
     frame = camera.get_frame()
     camera.finalise()
+    controller.shutdown()
 
     assert frame.shape == image.shape
     assert pvc_module.init_count == 1
@@ -795,10 +804,11 @@ def test_mmc_snapshot_disables_live_before_acquiring(monkeypatch):
     image = _image_config()
     core = FakeMMCCore(shape=image.shape)
     studio = FakeMMCStudio()
+    controller = MMCPeripheralController(core=core, studio=studio)
+    controller.initialise()
     camera = CameraFactory.create(
         CameraConfig(binding=BindingType.MMC, image=image),
-        core=core,
-        studio=studio,
+        peripheral_controllers=controller,
     )
     camera.initialise()
     original_snap = core.snap_image

@@ -372,7 +372,6 @@ class TigerAutofocus(Autofocus):
                 f"received {type(peripheral_ctrl)}."
             )
         self.peripheral_ctrl: TigerPeripheralController = peripheral_ctrl
-        self.tiger = peripheral_ctrl.tiger
         self.tiger_config: TigerAutofocusConfig = (
             tiger_config.copy() if tiger_config else TigerAutofocusConfigFactory.default_config()
         )
@@ -384,6 +383,11 @@ class TigerAutofocus(Autofocus):
             check_initialised=check_initialised,
             check_alive=check_alive,
         )
+
+    @property
+    def tiger(self):
+        """Always use the current connection, including after recovery."""
+        return self.peripheral_ctrl.tiger
 
     @staticmethod
     def _validate_pause(pause: float, name: str) -> float:

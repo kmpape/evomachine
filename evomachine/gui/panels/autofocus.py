@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import (
     QGridLayout,
@@ -272,6 +274,15 @@ class AutofocusPanel(QGroupBox):
         self.controller.unlock_autofocus()
 
     def update_status(self, payload: dict) -> None:
+        if payload.get("cached"):
+            locked = payload.get("is_locked")
+            if locked is not None:
+                if self.autofocus_locked != locked:
+                    self.state_label.setText("status: Locked" if locked else "status: Unlocked")
+                self.autofocus_locked = bool(locked)
+                self.locked_label.setText(f"locked: {self.autofocus_locked}")
+            self._sync_controls_enabled()
+            return
         status = payload.get("status", {})
         status_name = status.get("name") if isinstance(status, dict) else status
         self.autofocus_locked = bool(payload.get("is_locked"))
@@ -317,7 +328,7 @@ class AutofocusPanel(QGroupBox):
             self.config_values[key] = config[key]
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self.devices_initialised = hardware_available(payload, "autofocus")
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()

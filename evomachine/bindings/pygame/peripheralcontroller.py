@@ -3,8 +3,11 @@ from __future__ import annotations
 import os
 from typing import Any
 
-from evomachine.config import DMD_WIDTH_HEIGHT
+from evomachine.config import DMD_WIDTH_HEIGHT, get_logger
 from evomachine.peripherals.peripheralcontrollers import PeripheralController
+
+
+logger = get_logger(name=__name__)
 
 
 class FakeSurface:
@@ -145,6 +148,7 @@ class PygameDmdPeripheralController(PeripheralController):
                     os.environ["SDL_VIDEO_FULLSCREEN_DISPLAY"] = str(self.monitor_index)
                 self.surface = pygame.display.set_mode(size=self.size, flags=flags)
             except Exception:
+                logger.exception("Pygame display initialization failed; falling back to a 300x300 window.")
                 self.surface = pygame.display.set_mode(size=(300, 300), flags=getattr(pygame, "NOFRAME", 0))
         return self.surface is not None
 

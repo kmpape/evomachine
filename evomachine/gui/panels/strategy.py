@@ -521,6 +521,7 @@ class StrategySetupPanel(QGroupBox):
 
     def __init__(self, controller, parent: QWidget | None = None):
         super().__init__("Strategy Setup", parent)
+        self._hardware_ready = True
         self.controller = controller
         self.source_combo = NoWheelComboBox()
         self.source_combo.addItems(["Python Strategies", "AutoStrat"])
@@ -665,6 +666,7 @@ class StrategySetupPanel(QGroupBox):
         self.strategy_combo.currentIndexChanged.connect(self._show_selected_strategy)
         self.controller.strategies_received.connect(self.update_strategies)
         self.controller.strategy_status_received.connect(self.update_status)
+        self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
         self.controller.request_error.connect(self._show_request_error)
         self._sync_controls(strategy_status={})
         self.controller.refresh_strategies()
@@ -923,6 +925,11 @@ class StrategySetupPanel(QGroupBox):
             self._status_pending = True
             self.controller.refresh_strategy_status()
 
+    def update_lifecycle_status(self, payload: dict) -> None:
+        from evomachine.gui.panels.common import hardware_available
+        self._hardware_ready = hardware_available(payload, "strategy")
+        self._sync_controls(self._last_strategy_status)
+
     def update_status(self, payload: dict) -> None:
         self._status_pending = False
         if payload.get("running"):
@@ -1044,7 +1051,7 @@ class StrategySetupPanel(QGroupBox):
         )
         self.set_button.setEnabled(can_set and not running)
         self.strategy_combo.setEnabled(self.strategy_combo.count() > 0 and not running)
-        self.start_button.setEnabled(can_start)
+        self.start_button.setEnabled(can_start and self._hardware_ready)
         self.stop_button.setEnabled(running)
 
     def _selected_strategy(self) -> dict | None:

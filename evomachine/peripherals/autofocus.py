@@ -88,6 +88,7 @@ class Autofocus(Peripheral):
         self.name: str = name
         self._is_initialised: bool = False
         self._is_alive: bool = False
+        self._last_known_locked: bool | None = None
         self._check_initialised: bool = check_initialised
         self._check_alive: bool = check_alive
         self.config: AutofocusConfig | None = None
@@ -378,6 +379,7 @@ class Autofocus(Peripheral):
         self._require_ready(action="lock")
         logger.debug("Autofocus.lock: locking %s.", self.name)
         self._lock()
+        self._last_known_locked = True
 
     def unlock(self) -> None:
         """
@@ -394,6 +396,7 @@ class Autofocus(Peripheral):
         self._require_ready(action="unlock")
         logger.debug("Autofocus.unlock: unlocking %s.", self.name)
         self._unlock()
+        self._last_known_locked = False
 
     def reset_offset(self) -> Any:
         """Reset the autofocus lock reference at the current focal position."""
@@ -440,6 +443,7 @@ class Autofocus(Peripheral):
         self._require_ready(action="disable")
         logger.debug("Autofocus.disable: disabling %s.", self.name)
         self._disable()
+        self._last_known_locked = False
 
     def get_status(self) -> AutoFocusStatusType:
         """
@@ -471,7 +475,13 @@ class Autofocus(Peripheral):
             True when the binding reports a locked autofocus state.
         """
         self._require_ready(action="is_locked")
-        return self._is_locked()
+        self._last_known_locked = self._is_locked()
+        return self._last_known_locked
+
+    @property
+    def last_known_locked(self) -> bool | None:
+        """Return the last successful lock action/query without contacting hardware."""
+        return self._last_known_locked
 
     @abstractmethod
     def _initialise(self, force: bool = False) -> bool:

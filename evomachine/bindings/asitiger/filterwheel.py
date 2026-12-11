@@ -88,7 +88,6 @@ class TigerFilterWheel(FilterWheel):
                 f"received {type(peripheral_ctrl)}."
         )
         self.peripheral_ctrl: TigerPeripheralController = peripheral_ctrl
-        self.tiger = self.peripheral_ctrl.tiger
         self.filter_wheel_settings: dict[FilterWheelType, int] = (
             filter_wheel_settings.copy() if filter_wheel_settings else self.DEFAULT_FILTER_WHEEL_SETTINGS.copy()
         )
@@ -99,6 +98,11 @@ class TigerFilterWheel(FilterWheel):
             check_initialised=check_initialised,
             check_alive=check_alive,
         )
+
+    @property
+    def tiger(self):
+        """Always use the current connection, including after recovery."""
+        return self.peripheral_ctrl.tiger
 
     @staticmethod
     def _validate_filter_wheel_settings(filter_wheel_settings: dict[FilterWheelType, int]) -> None:

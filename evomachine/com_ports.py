@@ -22,9 +22,14 @@ def listPorts() -> str:
         print("Product", port.product)
 
 def get_port(hwid: str, display_name: str = ""):
-    ports: list[ListPortInfo] = [port for port in list(serial.tools.list_ports.comports()) if port.hwid == hwid]
+    # PySerial returns e.g. "USB VID:PID=16C0:0483 SER=... LOCATION=...".
+    # Configurations commonly supply only the VID:PID, or a longer identifying
+    # fragment when several boards share the same VID:PID.
+    available: list[ListPortInfo] = list(serial.tools.list_ports.comports())
+    ports = [port for port in available if hwid.casefold() in str(port.hwid).casefold()]
     if not ports:
-        msg = f"No port with hwid {hwid} found for {display_name}."
+        details = ", ".join(f"{port.device} [{port.hwid}]" for port in available) or "none"
+        msg = f"No port with hwid {hwid} found for {display_name}. Available ports: {details}."
         raise RuntimeError(msg)
     if len(ports) > 1:
         ports_str = "\n | ".join([str(port) for port in ports])

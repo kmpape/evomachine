@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from PyQt5.QtCore import QObject, QThread, pyqtSignal, pyqtSlot
+from PyQt5.QtCore import QTimer, QObject, QThread, pyqtSignal, pyqtSlot
 
 from evomachine.config import get_logger
 from evomachine.gui.image_payloads import (
@@ -38,6 +38,10 @@ class RpcClientWorker(QObject):
         try:
             self.response_ready.emit(self.client.request_object(request))
         except Exception as error:
+            if isinstance(error, (TimeoutError, ConnectionError, OSError)):
+                logger.warning("GUI transport failed for %s: %s", request.command.value, error)
+            else:
+                logger.exception("GUI transport failed for %s.", request.command.value)
             self.request_failed.emit(request, f"{type(error).__name__}: {error}")
 
     @pyqtSlot()
@@ -103,6 +107,12 @@ class EvoMachineGuiController(QObject):
         self._worker: RpcClientWorker | None = None
         self._closed = False
         self._request_commands: dict[str, GuiCommandType] = {}
+        self._completed_operation_ids: dict[str, str] = {}
+        self._last_device_states: dict[str, Any] = {}
+        self._completed_initialisation_id = None
+        self._initialisation_timer = QTimer(self)
+        self._initialisation_timer.setInterval(250)
+        self._initialisation_timer.timeout.connect(self._poll_initialisation)
         if start_worker:
             self._thread = QThread()
             self._worker = RpcClientWorker(client=self.client)
@@ -116,6 +126,7 @@ class EvoMachineGuiController(QObject):
         if self._closed:
             return
         self._closed = True
+        self._initialisation_timer.stop()
         self._request_shutdown_before_close()
         if self._worker is not None:
             self._worker.close()
@@ -153,6 +164,10 @@ class EvoMachineGuiController(QObject):
     def ping(self) -> None:
         self._send(GuiCommandType.PING)
 
+    def _poll_initialisation(self) -> None:
+        if GuiCommandType.INITIALISATION_STATUS not in self._request_commands.values():
+            self._send(GuiCommandType.INITIALISATION_STATUS)
+
     def initialise_devices(self) -> None:
         self._send(GuiCommandType.INITIALISE_DEVICES)
 
@@ -164,6 +179,11 @@ class EvoMachineGuiController(QObject):
 
     def refresh_controller_status(self) -> None:
         self._send(GuiCommandType.CONTROLLER_STATUS)
+
+    def refresh_cached_controller_status(self) -> None:
+        """Read recorded controller health without adding hardware probes."""
+        if GuiCommandType.CONTROLLER_CACHED_STATUS not in self._request_commands.values():
+            self._send(GuiCommandType.CONTROLLER_CACHED_STATUS)
 
     def refresh_logs(self, after_sequence: int = 0) -> None:
         self._send(GuiCommandType.LOGS_RECENT, {"after_sequence": after_sequence})
@@ -216,6 +236,9 @@ class EvoMachineGuiController(QObject):
 
     def return_stage_to_origin(self) -> None:
         self._send(GuiCommandType.STAGE_RETURN_ORIGIN)
+
+    def zero_stage_coordinates(self) -> None:
+        self._send(GuiCommandType.STAGE_ZERO_COORDINATES)
 
     def refresh_camera(self) -> None:
         self._send(GuiCommandType.CAMERA_STATUS)
@@ -302,7 +325,8 @@ class EvoMachineGuiController(QObject):
         self._send(GuiCommandType.ACQUISITION_TAKE_Z_STACK, self._with_image_transport(payload))
 
     def refresh_z_stack_operation(self) -> None:
-        self._send(GuiCommandType.ACQUISITION_Z_STACK_STATUS)
+        if GuiCommandType.ACQUISITION_Z_STACK_STATUS not in self._request_commands.values():
+            self._send(GuiCommandType.ACQUISITION_Z_STACK_STATUS)
 
     def refresh_filter_wheel(self) -> None:
         self._send(GuiCommandType.FILTER_WHEEL_STATUS)
@@ -420,7 +444,12 @@ class EvoMachineGuiController(QObject):
         self._send(GuiCommandType.SOFTWARE_FOCUS_CANCEL)
 
     def refresh_software_focus_operation(self) -> None:
-        self._send(GuiCommandType.SOFTWARE_FOCUS_OPERATION_STATUS)
+        if GuiCommandType.SOFTWARE_FOCUS_OPERATION_STATUS not in self._request_commands.values():
+            self._send(GuiCommandType.SOFTWARE_FOCUS_OPERATION_STATUS)
+
+    def show_latest_software_focus_stack(self) -> None:
+        """Request a fresh image transfer for the latest completed focus scan."""
+        self._send(GuiCommandType.SOFTWARE_FOCUS_LATEST_STACK, self._with_image_transport({}))
 
     def refresh_strategy_status(self) -> None:
         self._send(GuiCommandType.STRATEGY_STATUS, self._with_image_transport({}))
@@ -499,7 +528,16 @@ class EvoMachineGuiController(QObject):
         request = GuiRequest(command=command, payload={} if payload is None else payload)
         self._request_commands[request.request_id] = command
         if self._worker is None:
-            self._handle_response(self.client.request_object(request))
+            try:
+                response = self.client.request_object(request)
+            except Exception as error:
+                if isinstance(error, (TimeoutError, ConnectionError, OSError)):
+                    logger.warning("GUI transport failed for %s: %s", command.value, error)
+                else:
+                    logger.exception("GUI transport failed for %s.", command.value)
+                self._handle_request_failure(request, f"{type(error).__name__}: {error}")
+            else:
+                self._handle_response(response)
             return
         self.request_ready.emit(request)
 
@@ -529,6 +567,26 @@ class EvoMachineGuiController(QObject):
             self.response_error.emit(error)
             return
         payload = response.payload
+        # Cached reads also carry peripheral state changed by backend cleanup or
+        # other actions. Reuse the existing panel signals, only on state changes.
+        for key, state in payload.get("device_states", {}).items():
+            if key not in self._last_device_states or self._last_device_states[key] != state:
+                self._last_device_states[key] = state
+                payload = {**payload, **state} if key == "lifecycle" else {**payload, key: state}
+        initialisation = payload.get("initialisation")
+        if initialisation is None and payload.get("operation", {}).get("kind") == "initialisation":
+            initialisation = payload["operation"]
+        if isinstance(initialisation, dict) and not payload.get("cached"):
+            if initialisation.get("state") == "running":
+                self._initialisation_timer.start()
+            else:
+                self._initialisation_timer.stop()
+                operation_id = initialisation.get("operation_id")
+                if operation_id != self._completed_initialisation_id:
+                    self._completed_initialisation_id = operation_id
+                    result = initialisation.get("result")
+                    if isinstance(result, dict):
+                        payload = {**result, **payload}
         if "image_transport_probe" in payload:
             self._handle_image_transport_probe(payload["image_transport_probe"])
         if "coordinate" in payload:
@@ -586,7 +644,12 @@ class EvoMachineGuiController(QObject):
             operation = payload["operation"]
             self.operation_status_received.emit(operation)
             result = operation.get("result") if isinstance(operation, dict) else None
-            if isinstance(result, dict):
+            operation_id = operation.get("operation_id")
+            kind = operation.get("kind", "")
+            already_consumed = operation_id and self._completed_operation_ids.get(kind) == operation_id
+            if isinstance(result, dict) and not already_consumed:
+                if operation_id:
+                    self._completed_operation_ids[kind] = operation_id
                 if "coordinate" in result:
                     self.stage_coordinates_received.emit(result)
                 if "frame" in result:
@@ -628,5 +691,6 @@ class EvoMachineGuiController(QObject):
             can_read = probe_path.read_text(encoding="ascii") == token
             probe_path.unlink(missing_ok=True)
         except Exception:
+            logger.exception("Image transport probe read failed; falling back to socket TIFF transport.")
             can_read = False
         self._image_transport = IMAGE_TRANSPORT_TEMP_TIFF if can_read else IMAGE_TRANSPORT_SOCKET_TIFF

@@ -826,3 +826,22 @@ def test_stop_attempts_remaining_devices_after_one_failure(monkeypatch) -> None:
     assert dmd.none_count == 1
     assert camera.stop_count == 1
     assert stage.stop_count == 1
+
+
+def test_acquisition_uses_ready_led_source_when_another_source_failed():
+    from evomachine.bindings.virtual.peripheralcontroller import VirtualPeripheralController
+    from evomachine.peripherals.leds import LedConfig, LedFactory, LedManager
+    from evomachine.bindings.binding_types import BindingType
+    good, bad = VirtualPeripheralController(), VirtualPeripheralController()
+    good.initialise()
+    source = LedFactory.create(LedConfig(binding=BindingType.VIRTUAL,
+                               available_leds=[LEDType.LED_450_NM]), peripheral_controllers=good)
+    blocked = LedFactory.create(LedConfig(binding=BindingType.VIRTUAL,
+                                available_leds=[LEDType.LED_515_NM]), peripheral_controllers=bad)
+    source.initialise()
+    manager = FrameAcquisitionManager(camera=FakeCamera(), led_manager=LedManager([source, blocked]))
+    metadata = _metadata(leds={LEDType.LED_450_NM: 20}, filter_wheel=None)
+    frame = manager.take_frame(metadata)
+    assert frame.array is not None
+    with pytest.raises(RuntimeError, match="not initialised"):
+        manager.take_frame(_metadata(leds={LEDType.LED_515_NM: 20}, filter_wheel=None))

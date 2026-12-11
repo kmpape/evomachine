@@ -77,6 +77,53 @@ def test_request_errors_include_the_failed_command() -> None:
     assert generic == ["stage unavailable"]
 
 
+def test_cached_controller_status_polling_avoids_duplicate_pending_requests() -> None:
+    controller = EvoMachineGuiController(client=RecordingClient(), start_worker=False)
+    # Exercise the asynchronous request path without creating a socket or thread.
+    controller._worker = object()
+    requests, statuses = [], []
+    controller.request_ready.connect(requests.append)
+    controller.controller_status_received.connect(statuses.append)
+
+    controller.refresh_cached_controller_status()
+    controller.refresh_cached_controller_status()
+    assert [request.command for request in requests] == [GuiCommandType.CONTROLLER_CACHED_STATUS]
+    status = {"controllers": [{"name": "ASI Tiger", "connected": False}], "cached": True}
+    controller._handle_response(GuiResponse(request_id=requests[0].request_id, ok=True, payload=status))
+    assert statuses == [status]
+    controller.refresh_cached_controller_status()
+    assert len(requests) == 2
+    controller._handle_request_failure(requests[1], "endpoint unavailable")
+    assert not controller._request_commands
+    controller.refresh_cached_controller_status()
+    assert len(requests) == 3
+
+
+def test_gui_controller_sends_zero_stage_coordinates_request() -> None:
+    client = RecordingClient()
+    controller = EvoMachineGuiController(client=client, start_worker=False)
+    controller.zero_stage_coordinates()
+    assert client.requests[-1].command is GuiCommandType.STAGE_ZERO_COORDINATES
+    assert client.requests[-1].payload == {}
+
+
+def test_cached_lifecycle_does_not_consume_initialisation_result() -> None:
+    controller = EvoMachineGuiController(client=RecordingClient(), start_worker=False)
+    cameras = []
+    controller.camera_status_received.connect(cameras.append)
+    operation = {"kind": "initialisation", "operation_id": "initialisation-1", "state": "completed"}
+    controller._handle_response(GuiResponse(
+        request_id="cached", ok=True,
+        payload={"cached": True, "device_states": {"lifecycle": {"initialisation": operation}}},
+    ))
+    assert controller._completed_initialisation_id is None
+    controller._handle_response(GuiResponse(
+        request_id="initialisation", ok=True,
+        payload={"operation": {**operation, "result": {"camera": {"exposure": 150}}}},
+    ))
+    assert cameras == [{"exposure": 150}]
+
+
 def test_gui_stage_moves_are_non_blocking_so_stop_can_be_processed() -> None:
     client = RecordingClient()
     controller = EvoMachineGuiController(client=client, start_worker=False)
@@ -296,3 +343,35 @@ def test_gui_controller_requests_shutdown_before_closing_connection() -> None:
 
     assert [request.command for request in client.requests] == [GuiCommandType.SHUTDOWN]
     assert client.closed
+
+
+def test_stack_poll_has_one_pending_request_and_consumes_result_once():
+    controller = EvoMachineGuiController(client=RecordingClient(), start_worker=False)
+    controller._worker = object()
+    requests, frames = [], []
+    controller.request_ready.connect(requests.append)
+    controller.frame_received.connect(frames.append)
+    controller.refresh_z_stack_operation()
+    controller.refresh_z_stack_operation()
+    assert len(requests) == 1
+    payload = {"operation": {
+        "kind": "z_stack_acquisition", "state": "completed", "operation_id": "stack-1",
+        "result": {"frame": {"kind": "z_stack", "planes": 3}},
+    }}
+    controller._handle_response(GuiResponse(request_id=requests[0].request_id, ok=True, payload=payload))
+    controller.refresh_z_stack_operation()
+    assert len(requests) == 2
+    controller._handle_response(GuiResponse(request_id=requests[1].request_id, ok=True, payload=payload))
+    assert frames == [payload["operation"]["result"]["frame"]]
+    payload["operation"]["operation_id"] = "stack-2"
+    controller._handle_response(GuiResponse(request_id="next-stack", ok=True, payload=payload))
+    assert len(frames) == 2
+
+
+def test_latest_focus_stack_uses_preferred_image_transport():
+    client = RecordingClient()
+    controller = EvoMachineGuiController(client=client, start_worker=False)
+    controller._image_transport = "socket_tiff"
+    controller.show_latest_software_focus_stack()
+    assert client.requests[-1].command is GuiCommandType.SOFTWARE_FOCUS_LATEST_STACK
+    assert client.requests[-1].payload == {"image_transport": "socket_tiff"}

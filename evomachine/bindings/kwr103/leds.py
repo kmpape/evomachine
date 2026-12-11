@@ -35,6 +35,9 @@ class FakeKWR103:
         """Return whether the fake power supply is connected."""
         return self.connected
 
+    def query_serial_no(self) -> str:
+        return "KWR103" if self.connected else ""
+
     def disconnect(self) -> None:
         """Mark the fake power supply as disconnected."""
         self.connected = False

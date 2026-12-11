@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +9,7 @@ from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import (
+    QButtonGroup,
     QFileDialog,
     QGridLayout,
     QLabel,
@@ -63,6 +66,8 @@ class DmdPanel(QWidget):
         self.calibration_running = False
         self.custom_pattern_loaded = False
         self.custom_pattern_path: str | None = None
+        self._latest_status: dict = {}
+        self._active_pattern: str | None = None
         self.pattern_buttons: dict[str, QPushButton] = {}
         self.utility_buttons: dict[str, QPushButton] = {}
         self.calibration_buttons: dict[str, QPushButton] = {}
@@ -105,6 +110,13 @@ class DmdPanel(QWidget):
         layout.addStretch(1)
         self.setLayout(layout)
 
+        self.pattern_button_group = QButtonGroup(self)
+        self.pattern_button_group.setExclusive(True)
+        for button in (*self.pattern_buttons.values(), self.display_custom_pattern_button):
+            button.setCheckable(True)
+            button.setStyleSheet("QPushButton:checked { border: 2px solid #4dabf7; font-weight: 600; }")
+            self.pattern_button_group.addButton(button)
+
         for pattern, button in self.pattern_buttons.items():
             button.clicked.connect(
                 lambda _checked=False, selected=pattern: self._display_pattern(selected)
@@ -133,7 +145,7 @@ class DmdPanel(QWidget):
         self.controller.operation_status_received.connect(self.update_operation_status)
         self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
         self.controller.strategy_status_received.connect(self.update_strategy_status)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
         self._sync_controls_enabled()
 
     def _add_button_section(
@@ -206,6 +218,7 @@ class DmdPanel(QWidget):
         layout.addWidget(self.calibration_operation_label)
 
     def _display_pattern(self, pattern: str) -> None:
+        self._sync_pattern_selection()
         if not self.devices_initialised:
             self.status_label.setText("Run Initialise Devices before using DMD controls.")
             return
@@ -237,6 +250,7 @@ class DmdPanel(QWidget):
         self.controller.load_dmd_pattern(filename)
 
     def _display_custom_pattern(self) -> None:
+        self._sync_pattern_selection()
         if not self.custom_pattern_loaded:
             self.status_label.setText("Select and successfully load a custom pattern first.")
             return
@@ -307,9 +321,11 @@ class DmdPanel(QWidget):
             self.calibration_plot_windows.remove(window)
 
     def update_status(self, payload: dict) -> None:
+        self._latest_status.update(payload)
+        status = self._latest_status
         if "is_initialised" in payload:
-            self.devices_initialised = bool(payload.get("is_initialised")) and bool(
-                payload.get("is_alive", True)
+            self.devices_initialised = bool(status.get("is_initialised")) and bool(
+                status.get("is_alive", True)
             )
         self._update_config_limits(payload.get("camera_width_height"))
         self._update_calibration_files(
@@ -318,17 +334,30 @@ class DmdPanel(QWidget):
         )
         if "custom_pattern" in payload:
             self._update_custom_pattern(payload.get("custom_pattern"))
-        last_pattern = payload.get("last_pattern")
+        if "last_pattern" in payload:
+            self._active_pattern = payload["last_pattern"]
+            self._sync_pattern_selection()
+        last_pattern = status.get("last_pattern")
         pattern_text = f", pattern: {self._format_pattern(last_pattern)}" if last_pattern else ""
-        calibration_file = self._format_calibration_file(payload.get("calibration_file"))
+        calibration_file = self._format_calibration_file(status.get("calibration_file"))
         self.status_label.setText(
-            f"initialised: {payload.get('is_initialised')}, alive: {payload.get('is_alive')}, "
-            f"calibrated: {payload.get('is_calibrated')}{pattern_text}, calibration: {calibration_file}"
+            f"initialised: {status.get('is_initialised')}, alive: {status.get('is_alive')}, "
+            f"calibrated: {status.get('is_calibrated')}{pattern_text}, calibration: {calibration_file}"
         )
         self._sync_controls_enabled()
 
+    def _sync_pattern_selection(self) -> None:
+        """Highlight only the last confirmed pattern without submitting commands."""
+        self.pattern_button_group.setExclusive(False)
+        buttons = self.pattern_buttons | {"custom": self.display_custom_pattern_button}
+        for pattern, button in buttons.items():
+            blocked = button.blockSignals(True)
+            button.setChecked(pattern == self._active_pattern)
+            button.blockSignals(blocked)
+        self.pattern_button_group.setExclusive(True)
+
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self.devices_initialised = hardware_available(payload, "dmd")
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()
@@ -366,13 +395,16 @@ class DmdPanel(QWidget):
         self.load_calibration_button.setEnabled(manual_controls_enabled and has_calibration_files)
         self.cancel_calibration_button.setEnabled(self.calibration_running)
 
-    def _show_error(self, error: str) -> None:
+    def _request_error(self, command, error: str) -> None:
+        if not getattr(command, "value", str(command)).startswith("dmd."):
+            return
         text = self.status_label.text()
-        if text.startswith("Starting DMD calibration"):
+        if getattr(command, "value", command) == "dmd.calibrate":
             self.calibration_running = False
             self.calibration_poll_timer.stop()
             self._sync_controls_enabled()
-        loading_custom_pattern = text.startswith("Loading custom DMD pattern")
+        loading_custom_pattern = (getattr(command, "value", command) == "dmd.load_pattern"
+                                  and text.startswith("Loading custom DMD pattern"))
         if loading_custom_pattern:
             self.custom_pattern_loaded = False
             self.custom_pattern_space_label.setText("coordinates: load failed")
