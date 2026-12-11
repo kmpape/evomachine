@@ -274,6 +274,7 @@ class FakeFocusNavigator(FocusNavigator):
         self.software_focus = software_focus
         self.reference_focus = None
         self.config = FocusNavigatorConfig()
+        self.standard_config = None
         self._fov_states = {}
         self._reference_by_fov = {}
         self.review_reference = None
@@ -291,6 +292,10 @@ class FakeFocusNavigator(FocusNavigator):
         self.fov_order = list(fov_id_to_coordinate)
         self.current_fov_id = UNKNOWN_FOV_ID
         self.fov_configs = fov_configs
+
+    def effective_config(self, fov_id: int) -> FocusNavigatorConfig:
+        """Return the fake's shared focus configuration."""
+        return self.config
 
     def move(self, fov_id: int, manage_focus: bool = True, stop_event=None):
         del stop_event
@@ -930,6 +935,53 @@ def test_strategy_start_disables_all_leds_and_camera_live_mode() -> None:
     assert led_manager.disable_count == 1
     assert acquisition_manager.camera.live_mode_history == [False]
     assert automaton.strategy_has_started()
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_strategy_stop_ends_navigation_recording_even_if_halt_fails(monkeypatch, cleanup_fails):
+    automaton, _, navigator, _, _, _ = make_automaton()
+    automaton.start_strategy()
+    assert navigator._strategy_run is not None
+    if cleanup_fails:
+        def fail():
+            raise RuntimeError("halt failed")
+        monkeypatch.setattr(automaton, "act_on_halt", fail)
+        with pytest.raises(RuntimeError, match="halt failed"):
+            automaton.stop_strategy()
+    else:
+        automaton.stop_strategy()
+    assert navigator._strategy_run is None
+
+
+def test_shutdown_ends_strategy_navigation_recording():
+    automaton, _, navigator, _, _, _ = make_automaton()
+    automaton.start_strategy()
+    automaton.shutdown()
+    assert navigator._strategy_run is None
+
+
+def test_start_preserves_lock_when_first_fov_overrides_global_autofocus_off():
+    from tests.test_focusnavigator import FakeStage, FakeAutofocus
+
+    automaton, _, _, _, _, _ = make_automaton()
+    stage = FakeStage(Coordinate(0, 0, 55))
+    stage.initialise()
+    autofocus = FakeAutofocus()
+    navigator = FocusNavigator(stage=stage, autofocus=autofocus)
+    navigator.initialise_fovs({0: Coordinate(10, 20, 30)}, fov_configs={
+        0: FovConfig(navigator_config=FocusNavigatorConfig(use_autofocus=True)),
+    })
+    automaton.focus_nav = navigator
+    automaton._stage = stage
+    automaton._autofocus = autofocus
+    automaton._fovs = {0: Coordinate(10, 20, 30)}
+
+    automaton.start_strategy()
+    result = navigator.move(0)
+
+    assert result.is_locked
+    assert autofocus.history == []
+    assert stage.coordinate.z == 55
 
 
 def test_strategy_does_not_start_when_hardware_safety_preparation_fails(

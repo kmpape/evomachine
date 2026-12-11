@@ -26,7 +26,8 @@ from evomachine.acquisition import FrameAcquisitionSettings
 from evomachine.softwarefocus import ReferenceFocusSelectionConfig
 from evomachine.gui.panels.common import NoWheelComboBox
 from evomachine.gui.panels.config_dialog import ConfigFieldSpec as F, ConfigForm
-from evomachine.types import FilterWheelType, LEDType
+from evomachine.gui.panels.leds import GUI_LED_TYPES
+from evomachine.types import FilterWheelType
 
 
 METRICS = {
@@ -64,6 +65,13 @@ def _group(layout, title, widget):
 
 def _field(key, value, **kwargs):
     """Create a typed configuration-field specification from a default value."""
+    if key == "out_of_focus_wait_s":
+        kwargs.setdefault("help_text", "Maximum seconds to wait while CRISP reports K. "
+                          "At timeout, warn and continue imaging without confirmed focus.")
+        kwargs.setdefault("minimum", 0)
+    elif key == "out_of_focus_poll_interval_s":
+        kwargs.setdefault("help_text", "Seconds between CRISP K status polls and warnings. Must be positive.")
+        kwargs.setdefault("minimum", 0.001)
     kind = "bool" if isinstance(value, bool) else "int" if isinstance(value, int) else "float"
     return F(key.replace("_", " ").capitalize(), key, value, kind=kind, **kwargs)
 
@@ -179,7 +187,7 @@ class FrameEditor(ConfigForm):
             ),
             F("Use current LED states", "current_leds", leds is None, kind="bool"),
         ]
-        for led in LEDType:
+        for led in GUI_LED_TYPES:
             fields += [
                 F(
                     f"Use {led.name}",
@@ -209,7 +217,7 @@ class FrameEditor(ConfigForm):
             filter_wheel=None if values["filter_wheel"] == "NONE" else values["filter_wheel"],
             leds=None
             if values["current_leds"]
-            else {led.name: values[led.name] for led in LEDType if values[f"use_{led.name}"]},
+            else {led.name: values[led.name] for led in GUI_LED_TYPES if values[f"use_{led.name}"]},
         )
 
 
@@ -689,7 +697,8 @@ class StandardEditor(QWidget):
             refocus_using_software_focus=True,
             refocus_on_all_fovs=False,
             max_refocus_trials=10,
-            out_of_focus_wait_s=10.0,
+            out_of_focus_wait_s=60.0,
+            out_of_focus_poll_interval_s=2.0,
             post_autofocus_wait_s=3.0,
             post_move_wait_s=1.0,
             toggle_autofocus_on_channel_change=True,

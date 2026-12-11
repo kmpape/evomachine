@@ -486,6 +486,8 @@ class FrameAcquisitionManager:
         if frame_metadata.leds is not None:
             for led_type, brightness in frame_metadata.leds.items():
                 self.led_manager.set_led(led_type=led_type, brightness=brightness)
+        if self.stage is not None:
+            frame_metadata.coordinate = self.stage.get_coordinates(query_hardware=True).copy()
         frame_metadata.execution_time = now()
         frame_metadata.acquisition_monotonic = time.monotonic()
         frame = self.camera.get_frame(normalise=settings.normalise)

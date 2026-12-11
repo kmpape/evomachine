@@ -174,6 +174,26 @@ self.fov_configs = {
 }
 ```
 
+When a strategy starts with CRISP already engaged (F or K) and its first FoV uses
+hardware autofocus, its first move preserves the lock and settings and moves XY only. This
+first arrival bypasses saved Z, calibration, software focus, and unlock policies.
+Later explicit FoV CRISP settings apply normally; the next inheriting FoV returns
+to global settings. Until an override or reinitialisation, inherited FoVs keep
+the settings adopted at startup. Lock-loss recovery always uses global CRISP
+settings, including when recovery visits a FoV with an override.
+
+While CRISP reports K, navigation polls every 2 seconds for up to 60 seconds by
+default. Each poll warns with the FoV ID and measured XYZ. At the limit it logs
+another warning and continues imaging without confirmed focus. Stop cancels the
+wait. Both timing values are editable in the strategy focus configuration.
+
+During a strategy, each navigator move and focus outcome records measured XYZ,
+FoV ID, timestamp, and autofocus state through the normal application logger and
+its log files. The latest run's records remain in each FoV's `position_history`
+after Stop; `last_coordinate` holds the latest measured position. Manual/preflight
+navigation does not add to this history. Each acquired image also receives a
+fresh measured XYZ in its TIFF metadata just before capture.
+
 GUI-supplied per-FoV configs take precedence over strategy-provided configs for
 the same IDs. Reference-profile mode requires `use_autofocus=False`. A reference
 must be calibrated, visually reviewed, and accepted before it can correct focus.

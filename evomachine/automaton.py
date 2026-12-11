@@ -1477,7 +1477,12 @@ class Automaton:
         """Make strategy-controlled peripherals safe exactly once per run."""
         if self._strategy_cleanup_done:
             return
-        self.act_on_halt()
+        try:
+            self.act_on_halt()
+        finally:
+            finish_run = getattr(self.focus_nav, "finish_run", None)
+            if callable(finish_run):
+                finish_run()
         self._strategy_cleanup_done = True
         logger.info(
             "Strategy hardware cleanup completed: LEDs and live mode disabled; "
@@ -1554,6 +1559,7 @@ class Automaton:
             self._start_strategy_event.set()
             self._stop_event.set()
             self._shutdown_event.set()
+            self.focus_nav.finish_run()
         if errors:
             raise RuntimeError("Automaton shutdown completed with errors: " + "; ".join(errors))
 
@@ -1604,6 +1610,8 @@ class Automaton:
                 self._autofocus is not None
                 and focus_config is not None
                 and not focus_config.use_autofocus
+                and not any(self.focus_nav.effective_config(fov_id).use_autofocus
+                            for fov_id in self._fovs)
         ):
             try:
                 self._autofocus.unlock()

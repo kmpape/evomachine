@@ -1,6 +1,8 @@
 from evomachine.bindings.asitiger.peripheralcontroller import TigerPeripheralController
 from evomachine.coordinates import Coordinate, CoordinateBounds
-from evomachine.peripherals.stage import Stage
+from evomachine.peripherals.stage import Stage, StageMovementCancelled
+from asitiger.status import Status
+import time
 
 
 class FakeTigerStageController:
@@ -55,6 +57,10 @@ class FakeTigerStageController:
     def wait_until_idle(self, card_address_crisp: int | None = None) -> None:
         """Record a fake wait-until-idle call."""
         self.wait_calls.append(card_address_crisp)
+
+    def rdstat(self, axes: list[str]):
+        """Report stationary axes without simulating CRISP settling."""
+        return [Status.IDLE for _ in axes]
 
     def halt(self) -> None:
         """Record a fake halt command."""
@@ -165,7 +171,7 @@ class TigerStage(Stage):
             for axis, value in coordinate.to_dict().items()
         }
 
-    def _wait_until_idle(self) -> None:
+    def _wait_until_idle(self, axes: tuple[str, ...] = ("X", "Y", "Z")) -> None:
         """
         Wait until the Tiger controller reports idle.
 
@@ -177,7 +183,22 @@ class TigerStage(Stage):
         -------
         None
         """
-        self.tiger.wait_until_idle(card_address_crisp=self.peripheral_ctrl.card_address_crisp)
+        if not self._motion_only_wait:
+            self.tiger.wait_until_idle(card_address_crisp=self.peripheral_ctrl.card_address_crisp)
+            return
+        while True:
+            event = self._motion_wait_stop_event
+            if event is not None and event.is_set():
+                raise StageMovementCancelled("Stage movement wait cancelled.")
+            statuses = self.tiger.rdstat(list(axes))
+            if len(statuses) != len(axes):
+                raise RuntimeError("Tiger axis status response does not match the commanded axes.")
+            if all(getattr(status, "status", status) is Status.IDLE for status in statuses):
+                return
+            if event is None:
+                time.sleep(0.01)
+            elif event.wait(0.01):
+                raise StageMovementCancelled("Stage movement wait cancelled.")
 
     def _initialise(self, force: bool = False) -> bool:
         """
@@ -291,7 +312,7 @@ class TigerStage(Stage):
             return Coordinate.none_coordinate()
         self.tiger.move(coordinates=coordinates)
         if block:
-            self._wait_until_idle()
+            self._wait_until_idle(tuple(coordinates))
             return self._get_coordinates()
         return coordinate.copy()
 

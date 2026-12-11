@@ -845,3 +845,56 @@ def test_acquisition_uses_ready_led_source_when_another_source_failed():
     assert frame.array is not None
     with pytest.raises(RuntimeError, match="not initialised"):
         manager.take_frame(_metadata(leds={LEDType.LED_515_NM: 20}, filter_wheel=None))
+
+
+def test_capture_uses_fresh_xyz_after_imaging_setup_and_saves_tiff(tmp_path, monkeypatch):
+    from evomachine.filemanager import FileManager, FileNameConfig
+
+    camera = FakeCamera()
+    stage = FakeStage()
+    file_manager = FileManager(FileNameConfig(directory=tmp_path))
+    manager = _manager(camera=camera, stage=stage, file_manager=file_manager)
+    measurements = iter([Coordinate(1.2, 3.4, 56.7), Coordinate(8.9, 10.1, 12.3)])
+    last_measurement = []
+
+    def read_coordinates(query_hardware=True):
+        assert query_hardware is True
+        assert camera.exposures[-1] == 50
+        assert len(camera.normalise_calls) == len(last_measurement)
+        last_measurement.append(next(measurements))
+        return last_measurement[-1]
+
+    monkeypatch.setattr(stage, "get_coordinates", read_coordinates)
+    for frame_id in [1, 2]:
+        metadata = _metadata(frame_id=frame_id, fov_id=7, coordinate=Coordinate(100, 200, None))
+        frame = manager.take_frame(metadata, settings=FrameAcquisitionSettings(save=True))
+        expected = last_measurement[-1].copy()
+        assert frame.frame_metadata[0].coordinate == expected
+        saved = file_manager.load_tiff_metadata(frame.saved_paths[0])
+        assert saved["FrameMetaData"]["coordinate"] == expected.to_dict()
+        assert saved["FrameMetaData"]["fov_id"] == 7
+        last_measurement[-1].z = -999
+        assert metadata.coordinate == expected
+
+
+@pytest.mark.parametrize("coordinate", [None, Coordinate(1, 2, 3)])
+def test_capture_without_stage_preserves_caller_coordinate(coordinate):
+    frame = _manager().take_frame(_metadata(coordinate=coordinate))
+    assert frame.frame_metadata[0].coordinate == coordinate
+
+
+def test_coordinate_read_failure_aborts_capture_and_cleans_up(monkeypatch):
+    stage = FakeStage()
+    camera = FakeCamera()
+    leds = FakeLedManager()
+    manager = _manager(camera=camera, stage=stage, led_manager=leds,
+                       default_settings=FrameAcquisitionSettings(disable_leds_after=True))
+
+    def fail_read(query_hardware=True):
+        raise RuntimeError("position unavailable")
+
+    monkeypatch.setattr(stage, "get_coordinates", fail_read)
+    with pytest.raises(RuntimeError, match="position unavailable"):
+        manager.take_frame(_metadata())
+    assert camera.normalise_calls == []
+    assert leds.disable_count == 1

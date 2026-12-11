@@ -33,6 +33,9 @@ LED_GROUPS = (
     ("KWR103", (LEDType.LED_OVERHEAD,)),
 )
 
+# Temporary shared selection list until the backend exposes a machine LED catalogue.
+GUI_LED_TYPES = tuple(led for _group_name, leds in LED_GROUPS for led in leds)
+
 LED_LABELS = {
     LEDType.LED_385_NM: "385",
     LEDType.LED_450_NM: "450",

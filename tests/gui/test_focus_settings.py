@@ -54,6 +54,22 @@ def test_focus_dialog_round_trips_default_threshold(app):
     dialog.close()
 
 
+def test_focus_dialog_exposes_poll_interval_and_maximum_wait(app):
+    dialog = FocusSettingsDialog("Global Strategy Focus Settings", {})
+    navigation = dialog.standard.navigation
+    assert navigation.values()["out_of_focus_wait_s"] == 60
+    assert navigation.values()["out_of_focus_poll_interval_s"] == 2
+    navigation._widgets["out_of_focus_wait_s"].setValue(45)
+    navigation._widgets["out_of_focus_poll_interval_s"].setValue(1.5)
+    values = dialog.values()
+    assert values["out_of_focus_wait_s"] == 45
+    assert values["out_of_focus_poll_interval_s"] == 1.5
+    reopened = FocusSettingsDialog("Global Strategy Focus Settings", values)
+    assert reopened.values() == values
+    reopened.close()
+    dialog.close()
+
+
 def test_imaging_dialog_keeps_all_frames_and_checkbox_led_intensities(app):
     from copy import deepcopy
     from evomachine.gui.panels.focus_settings import FocusImagingDialog

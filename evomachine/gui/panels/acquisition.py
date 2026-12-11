@@ -28,7 +28,7 @@ from evomachine.gui.image_payloads import IMAGE_TRANSPORT_SOCKET_TIFF
 from evomachine.filemanager import FileNameConfig, FileNameField
 from evomachine.gui.panels.common import NoWheelComboBox
 from evomachine.gui.panels.config_dialog import ConfigDialog, ConfigFieldSpec, ConfigForm
-from evomachine.gui.panels.leds import LED_GROUPS, LED_LABELS
+from evomachine.gui.panels.leds import GUI_LED_TYPES, LED_LABELS
 from evomachine.gui.protocol import GuiCommandType
 from evomachine.types import FilterWheelType, LEDType
 
@@ -47,11 +47,7 @@ FILTER_WHEEL_CHOICES = tuple(
     for filter_type in FilterWheelType
     if filter_type is not FilterWheelType.UNKNOWN
 )
-ACQUISITION_LED_TYPES = tuple(
-    led_type
-    for _group_name, led_types in LED_GROUPS
-    for led_type in led_types
-)
+ACQUISITION_LED_TYPES = GUI_LED_TYPES
 
 FILENAME_FIELD_HELP = (
     (FileNameField.CHANNEL, "configured LED channel name"),

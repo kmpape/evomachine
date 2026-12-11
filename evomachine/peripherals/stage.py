@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from contextlib import contextmanager
+import threading
 from pydantic import field_validator
 
 from evomachine.config import get_logger
@@ -11,6 +13,10 @@ from evomachine.bindings.binding_types import BindingType
 from evomachine.types import AxisType, FovDirectionType, PositiveScalingType, UNKNOWN_FOV_ID
 
 logger = get_logger(name=__name__, is_peripheral=True)
+
+
+class StageMovementCancelled(RuntimeError):
+    """A cancellable physical-motion wait was interrupted."""
 
 
 class StageConfig(PeripheralConfig):
@@ -190,6 +196,8 @@ class Stage(Peripheral):
         self._zero_on_initialise: bool = zero_on_initialise
         "Whether initialisation establishes the current hardware position as XYZ zero."
         self.config: StageConfig | None = None
+        self._motion_only_wait = False
+        self._motion_wait_stop_event: threading.Event | None = None
         "Validated factory configuration used to create or update this stage."
         self._fov_direction_to_axis_sign: dict[FovDirectionType, tuple[AxisType, int]] = {
             FovDirectionType.UP: (AxisType.Y, -1),
@@ -359,6 +367,16 @@ class Stage(Peripheral):
         """
         logger.debug("Stage.stop: stopping %s.", self.name)
         self.halt()
+
+    @contextmanager
+    def motion_only_wait(self, stop_event: threading.Event | None = None):
+        """Let navigation handle focus settling separately from physical motion."""
+        previous = self._motion_only_wait, self._motion_wait_stop_event
+        self._motion_only_wait, self._motion_wait_stop_event = True, stop_event
+        try:
+            yield
+        finally:
+            self._motion_only_wait, self._motion_wait_stop_event = previous
 
     def get_coordinates(
             self,

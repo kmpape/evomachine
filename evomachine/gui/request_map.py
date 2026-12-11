@@ -393,6 +393,8 @@ def _standard_focus_config(facade, payload, base=None):
     values = {key: gui_bool_from_payload(payload, key, getattr(base, key)) for key in bool_fields}
     values.update(max_refocus_trials=int(payload.get("max_refocus_trials", base.max_refocus_trials)),
                   out_of_focus_wait_s=float(payload.get("out_of_focus_wait_s", base.out_of_focus_wait_s)),
+                  out_of_focus_poll_interval_s=float(payload.get(
+                      "out_of_focus_poll_interval_s", base.out_of_focus_poll_interval_s)),
                   post_autofocus_wait_s=float(payload.get("post_autofocus_wait_s", base.post_autofocus_wait_s)),
                   post_move_wait_s=float(payload.get("post_move_wait_s", base.post_move_wait_s)))
     values["default_fov_config"] = gui_fov_config_from_payload(
