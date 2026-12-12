@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +28,7 @@ from evomachine.gui.image_payloads import IMAGE_TRANSPORT_SOCKET_TIFF
 from evomachine.filemanager import FileNameConfig, FileNameField
 from evomachine.gui.panels.common import NoWheelComboBox
 from evomachine.gui.panels.config_dialog import ConfigDialog, ConfigFieldSpec, ConfigForm
-from evomachine.gui.panels.leds import LED_GROUPS, LED_LABELS
+from evomachine.gui.panels.leds import GUI_LED_TYPES, LED_LABELS
 from evomachine.gui.protocol import GuiCommandType
 from evomachine.types import FilterWheelType, LEDType
 
@@ -45,11 +47,7 @@ FILTER_WHEEL_CHOICES = tuple(
     for filter_type in FilterWheelType
     if filter_type is not FilterWheelType.UNKNOWN
 )
-ACQUISITION_LED_TYPES = tuple(
-    led_type
-    for _group_name, led_types in LED_GROUPS
-    for led_type in led_types
-)
+ACQUISITION_LED_TYPES = GUI_LED_TYPES
 
 FILENAME_FIELD_HELP = (
     (FileNameField.CHANNEL, "configured LED channel name"),
@@ -738,7 +736,7 @@ class ManualAcquisitionPanel(QGroupBox):
         self.acquire_button.clicked.connect(self._acquire_frame)
         self.controller.frame_received.connect(self.update_frame_status)
         self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
         self._sync_controls_enabled()
 
     def _acquire_frame(self) -> None:
@@ -757,7 +755,7 @@ class ManualAcquisitionPanel(QGroupBox):
         )
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self.devices_initialised = hardware_available(payload, "acquisition")
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()
@@ -769,7 +767,9 @@ class ManualAcquisitionPanel(QGroupBox):
     def _sync_controls_enabled(self) -> None:
         self.acquire_button.setEnabled(self.devices_initialised)
 
-    def _show_error(self, error: str) -> None:
+    def _request_error(self, command, error: str) -> None:
+        if not (command == GuiCommandType.ACQUISITION_TAKE_FRAME):
+            return
         if self.status_label.text().startswith("Acquiring frame"):
             self.status_label.setText(error)
 
@@ -811,7 +811,7 @@ class ZStackSettingsPanel(QGroupBox):
         self.acquire_button.clicked.connect(self._acquire_z_stack)
         self.controller.frame_received.connect(self.update_frame_status)
         self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
         self.controller.operation_status_received.connect(self.update_operation_status)
         self.operation_poll_timer.timeout.connect(self.controller.refresh_z_stack_operation)
         self._update_summary()
@@ -895,7 +895,8 @@ class ZStackSettingsPanel(QGroupBox):
         )
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self.devices_initialised = (hardware_available(payload, "acquisition")
+                                    and hardware_available(payload, "stage"))
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()
@@ -908,12 +909,14 @@ class ZStackSettingsPanel(QGroupBox):
         self.configure_button.setEnabled(not self.acquisition_running)
         self.acquire_button.setEnabled(self.devices_initialised and not self.acquisition_running)
 
-    def _show_error(self, error: str) -> None:
-        if self.status_label.text().startswith("Acquiring z-stack"):
+    def _request_error(self, command, error: str) -> None:
+        if command == GuiCommandType.ACQUISITION_TAKE_Z_STACK:
             self.acquisition_running = False
             self.operation_poll_timer.stop()
             self._sync_controls_enabled()
             self.status_label.setText(error)
+        elif command == GuiCommandType.ACQUISITION_Z_STACK_STATUS and self.acquisition_running:
+            self.status_label.setText(f"Z-stack status read failed; retrying: {error}")
 
 
 class FilenamePatternDialog(QDialog):
@@ -1106,7 +1109,7 @@ class OutputConfigurationPanel(QGroupBox):
         self.modify_pattern_button.clicked.connect(self._open_pattern_dialog)
         self.controller.acquisition_directory_received.connect(self.update_directory)
         self.controller.output_configuration_received.connect(self.update_configuration)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
         self.controller.request_error.connect(self._show_request_error)
         self.controller.refresh_acquisition_files()
 
@@ -1182,19 +1185,10 @@ class OutputConfigurationPanel(QGroupBox):
         self.pattern_label.setText("pattern: updating...")
         self.controller.set_acquisition_filename_pattern(dialog.pattern())
 
-    def _show_error(self, error: str) -> None:
-        """
-        Display an output-directory request failure when one is pending.
-
-        Parameters
-        ----------
-        error
-            User-facing error text emitted by the controller.
-
-        Returns
-        -------
-        None
-        """
+    def _request_error(self, command, error: str) -> None:
+        """Display a failed directory update without consuming another panel's error."""
+        if command != GuiCommandType.ACQUISITION_SET_DIRECTORY:
+            return
         if self.path_label.text().startswith("selecting:"):
             self.path_label.setText(error)
 
@@ -1259,7 +1253,7 @@ class SavedImageLoaderPanel(QGroupBox):
         self.controller.acquisition_files_received.connect(self.update_file_list)
         self.controller.acquisition_loading_directory_received.connect(self.update_loading_directory)
         self.controller.frame_received.connect(self.update_frame_status)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
         self._update_transport_label()
         self._sync_controls_enabled()
         self._refresh_files()
@@ -1373,7 +1367,9 @@ class SavedImageLoaderPanel(QGroupBox):
         transport = "socket" if self.force_socket_transport else "auto"
         self.transport_label.setText(f"transport: {transport}")
 
-    def _show_error(self, error: str) -> None:
+    def _request_error(self, command, error: str) -> None:
+        if not (command == GuiCommandType.ACQUISITION_LIST_FILES or command == GuiCommandType.ACQUISITION_LOAD_FRAME):
+            return
         if self.status_label.text().startswith(
             ("Loading images", "Refreshing", "Loading selected")
         ):
@@ -1401,7 +1397,7 @@ class AcquisitionStatusPanel(QGroupBox):
 
         self.controller.frame_received.connect(self.update_frame_status)
         self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
 
     def update_frame_status(self, payload: dict) -> None:
         kind = "z-stack" if payload.get("kind") == "z_stack" else "frame"
@@ -1422,8 +1418,10 @@ class AcquisitionStatusPanel(QGroupBox):
         self.saved_label.setToolTip("\n".join(saved_paths))
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        ready = bool(payload.get("devices_initialised")) and not bool(payload.get("shutdown"))
+        ready = hardware_available(payload, "acquisition")
         self.ready_label.setText("ready" if ready else "not ready")
 
-    def _show_error(self, error: str) -> None:
+    def _request_error(self, command, error: str) -> None:
+        if not (command == GuiCommandType.ACQUISITION_TAKE_FRAME or command == GuiCommandType.ACQUISITION_TAKE_Z_STACK or command == GuiCommandType.ACQUISITION_Z_STACK_STATUS):
+            return
         self.last_label.setText(error)

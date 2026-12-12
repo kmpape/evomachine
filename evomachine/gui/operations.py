@@ -9,6 +9,11 @@ from typing import Any
 from uuid import uuid4
 
 
+from evomachine.config import get_logger
+
+logger = get_logger(name=__name__)
+
+
 OperationReporter = Callable[[float, str], None]
 OperationRunner = Callable[[threading.Event, OperationReporter], Any]
 
@@ -127,6 +132,12 @@ class GuiOperationManager:
         try:
             result = runner(operation.cancel_event, report)
         except Exception as error:
+            if isinstance(error, TimeoutError):
+                logger.warning("Background operation %s (id=%s) timed out: %s",
+                               operation.kind, operation.operation_id, error)
+            else:
+                logger.exception("Background operation %s (id=%s) raised an exception; cancellation requested: %s.",
+                                 operation.kind, operation.operation_id, operation.cancel_event.is_set())
             with self._lock:
                 operation.state = "cancelled" if operation.cancel_event.is_set() else "failed"
                 operation.error = None if operation.cancel_event.is_set() else f"{type(error).__name__}: {error}"

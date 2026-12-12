@@ -598,7 +598,7 @@ class Automaton:
             for fov_id, fov_config in configs.items():
                 self.focus_nav.update_fov_config(fov_id=fov_id, fov_config=fov_config)
 
-    def initialise_devices(self) -> None:
+    def initialise_devices(self, cancelled=lambda: False, progress=lambda *_: None):
         """
         Initialise every configured peripheral.
 
@@ -610,11 +610,9 @@ class Automaton:
         -------
         None
         """
-        for device in self._iter_peripherals():
-            if not device.is_initialised():
-                device.initialise()
-        if not self.devices_is_initialised():
-            raise RuntimeError("Automaton.initialise_devices: not all devices initialised.")
+        from evomachine.initialisation import initialise_devices
+
+        return initialise_devices(self._iter_peripherals(), cancelled, progress)
 
     def devices_is_initialised(self) -> bool:
         """
@@ -629,7 +627,16 @@ class Automaton:
         bool
             True when all configured peripherals report initialised.
         """
-        return all(device.is_initialised() for device in self._iter_peripherals())
+        from evomachine.initialisation import lifecycle_devices
+        for device in lifecycle_devices(self._iter_peripherals()):
+            if not device.is_initialised():
+                return False
+            controller = getattr(device, "peripheral_ctrl", None)
+            if controller is not None and not (
+                controller.is_initialised() and getattr(controller, "_is_alive", False)
+            ):
+                return False
+        return True
 
     def _iter_peripherals(self) -> list[Any]:
         """
@@ -1470,7 +1477,12 @@ class Automaton:
         """Make strategy-controlled peripherals safe exactly once per run."""
         if self._strategy_cleanup_done:
             return
-        self.act_on_halt()
+        try:
+            self.act_on_halt()
+        finally:
+            finish_run = getattr(self.focus_nav, "finish_run", None)
+            if callable(finish_run):
+                finish_run()
         self._strategy_cleanup_done = True
         logger.info(
             "Strategy hardware cleanup completed: LEDs and live mode disabled; "
@@ -1547,6 +1559,7 @@ class Automaton:
             self._start_strategy_event.set()
             self._stop_event.set()
             self._shutdown_event.set()
+            self.focus_nav.finish_run()
         if errors:
             raise RuntimeError("Automaton shutdown completed with errors: " + "; ".join(errors))
 
@@ -1597,6 +1610,8 @@ class Automaton:
                 self._autofocus is not None
                 and focus_config is not None
                 and not focus_config.use_autofocus
+                and not any(self.focus_nav.effective_config(fov_id).use_autofocus
+                            for fov_id in self._fovs)
         ):
             try:
                 self._autofocus.unlock()
@@ -1677,7 +1692,7 @@ class Automaton:
         None
         """
         self._stop_event.set()
-        if self.devices_is_initialised():
+        if any(device.is_initialised() for device in self._iter_peripherals()):
             self.act_on_halt()
 
     def stopped(self) -> bool:

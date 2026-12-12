@@ -2,17 +2,23 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
+import json
+import math
 import threading
 import time
 from typing import Any
 
 from evomachine.coordinates import Coordinate
+from evomachine.config import get_logger
 from evomachine.softwarefocus import FocusCancelled, ReferenceProfile, SoftwareFocus, SoftwareFocusConfig
 from evomachine.peripherals.autofocus import Autofocus
-from evomachine.peripherals.stage import Stage
+from evomachine.peripherals.stage import Stage, StageMovementCancelled
 from evomachine.types import AutoFocusStatusType, FocusMode, FocusStatusType, UNKNOWN_FOV_ID
 from evomachine.utils import validate_dataclass_fields
+
+logger = get_logger(name=__name__)
 
 
 class _FocusNavigationCancelled(RuntimeError):
@@ -66,8 +72,10 @@ class FocusNavigatorConfig:
     "If True, try software focus recovery across all registered fovs."
     max_refocus_trials: int = 10
     "Maximum number of lock-loss recovery attempts before raising."
-    out_of_focus_wait_s: float = 10
-    "Seconds to wait after an OUT_OF_FOCUS autofocus status before checking lock state."
+    out_of_focus_wait_s: float = 60
+    "Maximum seconds to poll OUT_OF_FOCUS before warning and continuing."
+    out_of_focus_poll_interval_s: float = 2
+    "Seconds between autofocus status polls while outside focus tolerance."
     post_autofocus_wait_s: float = 3
     "Seconds to wait after autofocus initialisation/lock commands."
     post_move_wait_s: float = 1
@@ -106,13 +114,38 @@ class FocusNavigatorConfig:
             raise ValueError(
                 f"FocusNavigatorConfig: max_refocus_trials must be positive, received {self.max_refocus_trials}."
             )
-        for field_name in ("out_of_focus_wait_s", "post_autofocus_wait_s", "post_move_wait_s"):
+        for field_name in ("out_of_focus_wait_s", "out_of_focus_poll_interval_s",
+                           "post_autofocus_wait_s", "post_move_wait_s"):
             value = getattr(self, field_name)
             if not isinstance(value, int | float) or isinstance(value, bool):
                 raise TypeError(f"FocusNavigatorConfig: {field_name} must be numeric, received {type(value)}.")
-            if value < 0:
-                raise ValueError(f"FocusNavigatorConfig: {field_name} must be non-negative, received {value}.")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"FocusNavigatorConfig: {field_name} must be finite and non-negative, received {value}.")
+            if field_name == "out_of_focus_poll_interval_s" and value == 0:
+                raise ValueError("FocusNavigatorConfig: out_of_focus_poll_interval_s must be positive.")
             setattr(self, field_name, float(value))
+
+
+@dataclass(frozen=True)
+class NavigationPositionRecord:
+    """Measured position and focus state at a strategy navigation event."""
+
+    timestamp: float
+    fov_id: int
+    coordinate: Coordinate
+    autofocus_status: AutoFocusStatusType | None
+    is_locked: bool
+    reason: str
+
+
+@dataclass
+class _StrategyFocusRun:
+    """Run-local bookkeeping, separate from saved global and FoV settings."""
+
+    reuse_startup_lock: bool
+    retain_startup_settings: bool
+    global_autofocus_config: Any
+    first_move: bool = True
 
 
 @dataclass
@@ -139,6 +172,8 @@ class FocusNavigatorFovRecord:
     "True when recovery failed because the configured trial limit was reached."
     z_time_series: list[tuple[float | int | None, float, bool]] = field(default_factory=list)
     "History of recorded Z coordinate, timestamp, and autofocus locked state."
+    position_history: list[NavigationPositionRecord] = field(default_factory=list)
+    "Full measured coordinates recorded during the latest strategy run."
 
     def __post_init__(self) -> None:
         validate_dataclass_fields(
@@ -153,6 +188,7 @@ class FocusNavigatorFovRecord:
                 (self.skip_reason, [str, None]),
                 (self.max_refocus_trials_reached, bool),
                 (self.z_time_series, list),
+                (self.position_history, list),
             ],
         )
         if not isinstance(self.fov_id, int) or isinstance(self.fov_id, bool):
@@ -170,6 +206,7 @@ class FocusNavigator:
             config: FocusNavigatorConfig | None = None,
             sleep_func: Callable[[float], None] = time.sleep,
             time_func: Callable[[], float] = time.time,
+            monotonic_func: Callable[[], float] = time.monotonic,
     ):
         """
         Initialise a focus navigator.
@@ -188,6 +225,8 @@ class FocusNavigator:
             Function used for wait periods, injected for tests.
         time_func
             Function used to timestamp Z records, injected for tests.
+        monotonic_func
+            Monotonic clock used to bound autofocus settling waits.
 
         Returns
         -------
@@ -214,8 +253,11 @@ class FocusNavigator:
             raise TypeError(f"FocusNavigator.__init__: sleep_func must be callable, received {type(sleep_func)}.")
         if not callable(time_func):
             raise TypeError(f"FocusNavigator.__init__: time_func must be callable, received {type(time_func)}.")
+        if not callable(monotonic_func):
+            raise TypeError("FocusNavigator.__init__: monotonic_func must be callable.")
         self._sleep_func = sleep_func
         self._time_func = time_func
+        self._monotonic_func = monotonic_func
         self._fov_states: dict[int, FocusNavigatorFovRecord] = {}
         self._fov_order: list[int] = []
         self._current_fov_id: int | None = None
@@ -226,6 +268,8 @@ class FocusNavigator:
         self._initial_focus_prepared = False
         self.review_reference: Callable | None = None
         self.last_software_focus: SoftwareFocus | None = None
+        self._strategy_run: _StrategyFocusRun | None = None
+        self.last_coordinate: Coordinate | None = None
 
     def update_config(self, config: FocusNavigatorConfig) -> None:
         if not isinstance(config, FocusNavigatorConfig):
@@ -269,12 +313,28 @@ class FocusNavigator:
             raise RuntimeError("Stage rejected coordinates for the selected focus modes.")
 
     def prepare_run(self) -> None:
+        """Start strategy recording and adopt an existing lock without recalibration."""
         self._initial_focus_prepared = False
         self._active_autofocus_initialise_config = None
+        uses_hardware_focus = any(self.effective_config(fov_id).use_autofocus
+                                  for fov_id in self._fov_states)
+        reuse_lock = bool(uses_hardware_focus and self.autofocus is not None
+                          and self.autofocus.is_locked())
+        global_config = (self.standard_config or self.config).autofocus_initialise_config
+        if global_config is None:
+            global_config = getattr(self.autofocus, "tiger_config", None)
+        self._strategy_run = _StrategyFocusRun(reuse_lock, reuse_lock, deepcopy(global_config))
+        self.last_coordinate = None
+        for state in self._fov_states.values():
+            state.position_history.clear()
         if self.review_reference is not None:
             if self.software_focus is not None:
                 self.software_focus.clear_reference()
                 self.software_focus.clear_fov_references()
+
+    def finish_run(self) -> None:
+        """End strategy-only recording while retaining the completed history."""
+        self._strategy_run = None
 
     def reference_for_fov(self, fov_id: int) -> SoftwareFocus:
         base = self._require_reference_focus()
@@ -416,6 +476,9 @@ class FocusNavigator:
              stop_event: threading.Event | None = None) -> FocusNavigatorFovRecord:
         self._require_fov(fov_id)
         with self._for_fov(fov_id):
+            if self._strategy_run is not None:
+                with self.stage.motion_only_wait(stop_event):
+                    return self._move_configured(fov_id, manage_focus, stop_event)
             return self._move_configured(fov_id, manage_focus, stop_event)
 
     def _move_configured(
@@ -446,6 +509,32 @@ class FocusNavigator:
             raise TypeError(f"FocusNavigator.move: manage_focus must be bool, received {type(manage_focus)}.")
         try:
             self._check_cancelled(stop_event)
+            run = self._strategy_run
+            if run is not None and run.first_move:
+                run.first_move = False
+                if run.reuse_startup_lock and self._workflow_config.use_autofocus:
+                    self._initial_focus_prepared = True
+                    policy = self._fov_states[fov_id].fov_config
+                    conflicts = (
+                        self._workflow_config.initialise_from_first_fov_z
+                        or policy.run_software_focus_on_arrival
+                        or not policy.lock_autofocus_during_arrival_move
+                        or not policy.lock_autofocus_on_fov
+                        or self._autofocus_initialise_config_for_fov(fov_id) is not None
+                    )
+                    log = logger.warning if conflicts else logger.info
+                    log("First strategy FoV %s: preserving the existing CRISP lock and settings; "
+                        "bypassing first-arrival focus setup and saved Z.", fov_id)
+                    self._move_stage(
+                        self._stage_registration_coordinate(self._fov_states[fov_id].coordinate, True),
+                        fov_id,
+                    )
+                    self._current_fov_id = fov_id
+                    self._check_cancelled(stop_event)
+                    if manage_focus:
+                        return self.manage_focus(fov_id, stop_event=stop_event)
+                    return self._result(fov_id, self._autofocus_is_locked(default=False), False, FocusStatusType.UNKNOWN)
+                run.retain_startup_settings = False
             if self._workflow_config.focus_mode == FocusMode.REFERENCE_PROFILE:
                 focus = self.reference_for_fov(fov_id)
                 if manage_focus and focus.reference is None:
@@ -455,16 +544,15 @@ class FocusNavigator:
                     target = self._fov_states[fov_id].coordinate.copy()
                     if target.z is None:
                         raise RuntimeError("Initial reference calibration needs a saved focal Z.")
-                    self.stage.move(target=target, block=True)
+                    self._move_stage(target, fov_id)
                     self._current_fov_id = fov_id
                     profile = focus.calibrate(stop_event=stop_event)
                     if not self.review_reference(profile, fov_id, stop_event):
                         raise FocusCancelled("Reference rejected.")
                     focus.accept_reference()
                 self._disable_reference_autofocus()
-                self.stage.move(
-                    target=self._stage_registration_coordinate(self._fov_states[fov_id].coordinate, True),
-                    block=True,
+                self._move_stage(
+                    self._stage_registration_coordinate(self._fov_states[fov_id].coordinate, True), fov_id,
                 )
                 self._current_fov_id = fov_id
                 self._initial_focus_prepared = True
@@ -477,7 +565,7 @@ class FocusNavigator:
             if not self._initial_focus_prepared:
                 if self._workflow_config.initialise_from_first_fov_z:
                     self._disable_reference_autofocus()
-                    self.stage.move(target=self._fov_states[fov_id].coordinate.copy(), block=True)
+                    self._move_stage(self._fov_states[fov_id].coordinate.copy(), fov_id)
                     self.invalidate_hardware_focus()
                 self._initial_focus_prepared = True
             self._prepare_for_departure(target_fov_id=fov_id)
@@ -487,7 +575,7 @@ class FocusNavigator:
             else:
                 target = self._stage_registration_coordinate(
                     self._fov_states[fov_id].coordinate, self._workflow_config.use_autofocus)
-                self.stage.move(target=target, block=True)
+                self._move_stage(target, fov_id)
                 self._current_fov_id = fov_id
                 self._check_cancelled(stop_event)
                 arrival_status = self._handle_arrival(fov_id=fov_id, stop_event=stop_event)
@@ -587,10 +675,9 @@ class FocusNavigator:
                 software_focus_status=FocusStatusType.UNKNOWN,
             )
         self._require_autofocus()
-        if self.autofocus.get_status() == AutoFocusStatusType.OUT_OF_FOCUS:
-            self._wait(self._workflow_config.out_of_focus_wait_s, stop_event=stop_event)
+        status = self._wait_for_focus(fov_id, stop_event)
         if self.autofocus.is_locked():
-            self._record_current_z(fov_id=fov_id, is_locked=True)
+            self._record_current_z(fov_id=fov_id, is_locked=True, status=status)
             return self._result(
                 fov_id=fov_id,
                 is_locked=True,
@@ -647,7 +734,8 @@ class FocusNavigator:
                     max_refocus_trials_reached=True,
                 )
             raise
-        self._record_current_z(fov_id=fov_id, is_locked=self._autofocus_is_locked(default=False))
+        status = self._wait_for_focus(fov_id, stop_event)
+        self._record_current_z(fov_id=fov_id, is_locked=self._autofocus_is_locked(default=False), status=status)
         return self._result(
             fov_id=fov_id,
             is_locked=self._autofocus_is_locked(default=False),
@@ -949,6 +1037,8 @@ class FocusNavigator:
         if self._workflow_config.use_autofocus:
             if software_focus_status == FocusStatusType.IN_FOCUS:
                 self._active_autofocus_initialise_config = object()
+                if self._strategy_run is not None:
+                    self._strategy_run.retain_startup_settings = False
             reinitialised = self._ensure_autofocus_config(
                 fov_id=fov_id,
                 stop_event=stop_event,
@@ -983,6 +1073,9 @@ class FocusNavigator:
         autofocus = self._require_autofocus()
         self._check_cancelled(stop_event)
         target_config = self._autofocus_initialise_config_for_fov(fov_id=fov_id)
+        if (self._strategy_run is not None and self._strategy_run.retain_startup_settings
+                and self._explicit_autofocus_config(fov_id) is None):
+            return False
         if target_config == self._active_autofocus_initialise_config:
             return False
         if autofocus.is_locked():
@@ -1010,8 +1103,25 @@ class FocusNavigator:
         Any | None
             Per-fov autofocus config, global fallback config, or None.
         """
-        fov_config = self._fov_states[fov_id].fov_config.autofocus_initialise_config
-        return self._workflow_config.autofocus_initialise_config if fov_config is None else fov_config
+        explicit = self._explicit_autofocus_config(fov_id)
+        if explicit is not None:
+            return explicit
+        if self._strategy_run is not None:
+            return self._strategy_run.global_autofocus_config
+        return self._workflow_config.autofocus_initialise_config
+
+    def _explicit_autofocus_config(self, fov_id: int) -> Any | None:
+        """Return a FoV CRISP override, excluding inherited global settings."""
+        policy = self._fov_states[fov_id].fov_config
+        if policy.autofocus_initialise_config is not None:
+            return policy.autofocus_initialise_config
+        return None if policy.navigator_config is None else policy.navigator_config.autofocus_initialise_config
+
+    def _recovery_autofocus_config(self, fov_id: int) -> Any | None:
+        """Use global CRISP settings for strategy lock-loss recovery."""
+        if self._strategy_run is not None:
+            return self._strategy_run.global_autofocus_config
+        return self._autofocus_initialise_config_for_fov(fov_id)
 
     def _should_toggle_autofocus(self, target_fov_id: int) -> bool:
         """
@@ -1066,7 +1176,7 @@ class FocusNavigator:
         autofocus = self._require_autofocus()
         self._check_cancelled(stop_event)
         autofocus.unlock()
-        self.stage.move(target=self._fov_states[fov_id].coordinate.copy(), block=True)
+        self._move_stage(self._fov_states[fov_id].coordinate.copy(), fov_id)
         self._current_fov_id = fov_id
         self._check_cancelled(stop_event)
         fov_config = self._fov_states[fov_id].fov_config
@@ -1112,17 +1222,17 @@ class FocusNavigator:
         """
         previous_fov_id = self._previous_fov_id(fov_id=original_fov_id)
         self._check_cancelled(stop_event)
-        self.stage.move(target=self._fov_states[previous_fov_id].coordinate.copy(), block=True)
+        self._move_stage(self._fov_states[previous_fov_id].coordinate.copy(), previous_fov_id)
         self._current_fov_id = previous_fov_id
         self._check_cancelled(stop_event)
         self._initialise_and_lock_autofocus(
-            config=self._autofocus_initialise_config_for_fov(fov_id=previous_fov_id),
+            config=self._recovery_autofocus_config(fov_id=previous_fov_id),
             lock_after_initialise=True,
             stop_event=stop_event,
         )
-        self._active_autofocus_initialise_config = self._autofocus_initialise_config_for_fov(fov_id=previous_fov_id)
+        self._active_autofocus_initialise_config = self._recovery_autofocus_config(fov_id=previous_fov_id)
         self._wait(self._workflow_config.post_autofocus_wait_s, stop_event=stop_event)
-        self.stage.move(target=original_fov_id, block=True)
+        self._move_stage(original_fov_id, original_fov_id)
         self._current_fov_id = original_fov_id
         self._check_cancelled(stop_event)
         self._update_recorded_z(fov_id=original_fov_id)
@@ -1155,7 +1265,7 @@ class FocusNavigator:
         last_status = FocusStatusType.UNKNOWN
         for _ in range(attempts):
             self._check_cancelled(stop_event)
-            self.stage.move(target=self._fov_states[candidate_fov_id].coordinate.copy(), block=True)
+            self._move_stage(self._fov_states[candidate_fov_id].coordinate.copy(), candidate_fov_id)
             self._current_fov_id = candidate_fov_id
             self._check_cancelled(stop_event)
             last_status = self._run_software_focus(
@@ -1164,7 +1274,7 @@ class FocusNavigator:
             )
             self._check_cancelled(stop_event)
             if last_status == FocusStatusType.IN_FOCUS:
-                target_config = self._autofocus_initialise_config_for_fov(fov_id=candidate_fov_id)
+                target_config = self._recovery_autofocus_config(fov_id=candidate_fov_id)
                 self._initialise_and_lock_autofocus(
                     config=target_config,
                     lock_after_initialise=True,
@@ -1173,7 +1283,7 @@ class FocusNavigator:
                 self._active_autofocus_initialise_config = target_config
                 self._update_recorded_z(fov_id=candidate_fov_id)
                 if candidate_fov_id != original_fov_id:
-                    self.stage.move(target=original_fov_id, block=True)
+                    self._move_stage(original_fov_id, original_fov_id)
                     self._current_fov_id = original_fov_id
                     self._check_cancelled(stop_event)
                 return last_status
@@ -1235,8 +1345,10 @@ class FocusNavigator:
         """
         autofocus = self._require_autofocus()
         self._check_cancelled(stop_event)
+        if self._strategy_run is not None:
+            self._strategy_run.retain_startup_settings = False
         is_success = autofocus.initialise_autofocus(
-            config=self._workflow_config.autofocus_initialise_config if config is None else config,
+            config=config,
             lock_after_initialise=False,
         )
         if not is_success:
@@ -1300,7 +1412,67 @@ class FocusNavigator:
             return default
         return self.autofocus.is_locked()
 
-    def _record_current_z(self, fov_id: int, is_locked: bool) -> None:
+    def _move_stage(self, target: Coordinate | int, fov_id: int) -> None:
+        """Move and retain measured strategy positions without changing XY targets."""
+        try:
+            self.stage.move(target=target, block=True)
+        except StageMovementCancelled as error:
+            raise _FocusNavigationCancelled(str(error)) from error
+        self._record_position(fov_id, "move_complete")
+
+    def _record_position(self, fov_id: int, reason: str, *,
+                         coordinate: Coordinate | None = None,
+                         status: AutoFocusStatusType | None = None,
+                         is_locked: bool | None = None) -> Coordinate | None:
+        """Append a strategy-only position snapshot and persist it via normal logging."""
+        if self._strategy_run is None:
+            return coordinate
+        if coordinate is None:
+            coordinate = self.stage.get_coordinates(query_hardware=True)
+        self.last_coordinate = coordinate.copy()
+        if status is None and self._workflow_config.use_autofocus and self.autofocus is not None:
+            status = self.autofocus.get_status()
+        if is_locked is None:
+            is_locked = status in {AutoFocusStatusType.IN_FOCUS, AutoFocusStatusType.OUT_OF_FOCUS}
+        entry = NavigationPositionRecord(
+            self._time_func(), fov_id, coordinate.copy(), status, is_locked, reason,
+        )
+        self._fov_states[fov_id].position_history.append(entry)
+        logger.info("Navigator position: %s", json.dumps({
+            "timestamp": entry.timestamp, "fov_id": fov_id,
+            "coordinate": entry.coordinate.to_dict(),
+            "autofocus_status": None if status is None else status.value,
+            "is_locked": is_locked, "reason": reason,
+        }))
+        return coordinate
+
+    def _wait_for_focus(self, fov_id: int, stop_event: threading.Event | None) -> AutoFocusStatusType:
+        """Poll correcting CRISP states, warning at each poll and on timeout."""
+        autofocus = self._require_autofocus()
+        started = self._monotonic_func()
+        maximum = self._workflow_config.out_of_focus_wait_s
+        while True:
+            self._check_cancelled(stop_event)
+            status = autofocus.get_status()
+            if status is not AutoFocusStatusType.OUT_OF_FOCUS:
+                return status
+            coordinate = self.stage.get_coordinates(query_hardware=True)
+            self.last_coordinate = coordinate.copy()
+            elapsed = self._monotonic_func() - started
+            self._record_position(fov_id, "focus_wait", coordinate=coordinate, status=status)
+            logger.warning("CRISP K: FoV %s XYZ=%s; outside focus tolerance after %.1fs "
+                           "(maximum %.1fs).", fov_id, coordinate, elapsed, maximum)
+            if elapsed >= maximum:
+                self._record_position(fov_id, "focus_wait_timeout", coordinate=coordinate, status=status)
+                logger.warning("CRISP focus wait timed out: FoV %s XYZ=%s after %.1fs; "
+                               "continuing acquisition without confirmed focus.",
+                               fov_id, coordinate, elapsed)
+                return status
+            self._wait(min(self._workflow_config.out_of_focus_poll_interval_s,
+                           maximum - elapsed), stop_event)
+
+    def _record_current_z(self, fov_id: int, is_locked: bool,
+                          status: AutoFocusStatusType | None = None) -> None:
         """
         Read current Z, update stored coordinate, and append time-series state.
 
@@ -1320,6 +1492,8 @@ class FocusNavigator:
             (coordinate.z, self._time_func(), is_locked)
         )
         self._fov_states[fov_id].is_locked = is_locked
+        self._record_position(fov_id, "focus_outcome", coordinate=coordinate,
+                              status=status, is_locked=is_locked)
 
     def _update_recorded_z(self, fov_id: int) -> Coordinate:
         """
@@ -1333,13 +1507,14 @@ class FocusNavigator:
         Returns
         -------
         Coordinate
-            Updated stored coordinate.
+            Full measured coordinate; only Z is copied into the saved FoV target.
         """
         current_coordinate = self.stage.get_coordinates(query_hardware=True)
         state_coordinate = self._fov_states[fov_id].coordinate.copy()
         state_coordinate.z = current_coordinate.z
         self._fov_states[fov_id].coordinate = state_coordinate
-        return state_coordinate
+        self.last_coordinate = current_coordinate.copy()
+        return current_coordinate
 
     def _result(
             self,

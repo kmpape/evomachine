@@ -10,10 +10,9 @@ import numpy as np
 
 from evomachine.acquisition import FrameAcquisitionSettings
 from evomachine.softwarefocus import (
-    FocusScoringConfig, ReferenceFocusSelectionConfig, SoftwareFocus,
-    SoftwareFocusConfig, SCORING_CONFIG_TYPES,
+    ReferenceFocusSelectionConfig, SoftwareFocusConfig,
 )
-from evomachine.types import FilterWheelType, FocusScoringType, FocusSelectionType, LEDType
+from evomachine.types import FilterWheelType, FocusSelectionType, LEDType
 
 
 def frame_payload(frame):
@@ -214,6 +213,14 @@ class ReferenceReview:
     event: threading.Event = field(default_factory=threading.Event)
 
 
+@dataclass(frozen=True)
+class LatestFocusStack:
+    """Inspection data for the latest completed manual focus scan."""
+
+    array: np.ndarray
+    z_coordinates: np.ndarray
+
+
 class FocusGuiState:
     """Keep manual experiments separate from strategy focus configuration/results.
 
@@ -226,6 +233,7 @@ class FocusGuiState:
         """Attach independent manual focus and strategy review state to a facade."""
         self.facade = facade
         self.manual_software = None
+        self.latest_stack: LatestFocusStack | None = None
         self.review: ReferenceReview | None = None
         self.lock = threading.Lock()
         acquisition = getattr(facade.automaton, "acq_mngr", None)
@@ -244,6 +252,21 @@ class FocusGuiState:
             self.facade.automaton.gui_process_requests()
             if self.facade.automaton.strategy_has_stopped():
                 self.facade.automaton._stop_event.set()
+
+    def retain_scan(self, scan):
+        """Replace inspection data only when a complete scan is available."""
+        if scan is None:
+            return
+        array = scan.display_stack
+        if array is None:
+            array = scan.frame.array
+        with self.lock:
+            self.latest_stack = LatestFocusStack(array, scan.z_coordinates)
+
+    def stack_snapshot(self):
+        """Return a stable array reference without copying or touching hardware."""
+        with self.lock:
+            return self.latest_stack
 
     def invalidate_hardware_focus(self):
         """Invalidate cached hardware-focus state when the navigator supports it."""
@@ -328,7 +351,6 @@ def strategy_reference_decide(facade, payload):
 
 def focus_defaults(facade, payload):
     """Return authoritative strategy focus and autofocus defaults for GUI editors."""
-    facade.focus_state.reference()
     return {
         "focus_defaults": dict(
             software_focus=software_payload(facade.gui_strategy_software_focus().default_config),

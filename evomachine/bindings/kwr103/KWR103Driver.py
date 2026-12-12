@@ -37,7 +37,7 @@ class KWR103:
         return ans
     
     def connect(self):
-        self._Serial = serial.Serial(self.port, baudrate=115200)
+        self._Serial = serial.Serial(self.port, baudrate=115200, timeout=1.0, write_timeout=1.0)
 
     def is_connected(self) -> bool:
         return bool(self._Serial is not None and self._Serial.is_open)

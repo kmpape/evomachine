@@ -107,7 +107,7 @@ class PeripheralControllerStatusPanel(QWidget):
         self,
         controller,
         statuses: Iterable[ControllerStatus] | None = None,
-        refresh_interval_ms: int = 20 * 60 * 1000,
+        refresh_interval_ms: int = 1000,
         parent: QWidget | None = None,
     ):
         """Create the combined status and lifecycle panel.
@@ -115,7 +115,7 @@ class PeripheralControllerStatusPanel(QWidget):
         Args:
             controller: Shared GUI controller used for status requests and signals.
             statuses: Optional initial peripheral status records.
-            refresh_interval_ms: Milliseconds between automatic Ping requests.
+            refresh_interval_ms: Milliseconds between reads of cached controller state.
             parent: Optional owning Qt widget.
         """
         super().__init__(parent)
@@ -123,7 +123,7 @@ class PeripheralControllerStatusPanel(QWidget):
         self.automaton_row = ControllerStatusRow(
             ControllerStatus("Automaton", False, "No status response received.")
         )
-        self.initialise_button = QPushButton("Initialise")
+        self.initialise_button = QPushButton("(Re)initialise")
         self.stop_button = QPushButton("Stop")
         self.shutdown_button = QPushButton("Shutdown")
         self.refresh_button = QPushButton("Refresh Status")
@@ -159,7 +159,7 @@ class PeripheralControllerStatusPanel(QWidget):
 
         self.refresh_timer = QTimer(self)
         self.refresh_timer.setInterval(refresh_interval_ms)
-        self.refresh_timer.timeout.connect(self.controller.ping)
+        self.refresh_timer.timeout.connect(self.controller.refresh_cached_controller_status)
         self.refresh_timer.start()
         QTimer.singleShot(0, self.controller.ping)
 
@@ -186,13 +186,14 @@ class PeripheralControllerStatusPanel(QWidget):
         controllers = payload.get("controllers", [])
         self.set_statuses(
             ControllerStatus(
-                name=item.get("name") or item.get("type") or "Peripheral controller",
+                name=(item.get("name") or item.get("type") or "Controller").replace("Peripheral ", ""),
                 connected=bool(item.get("connected")),
                 description=self._description(item),
             )
             for item in controllers
         )
-        self.status_label.setText(f"Last checked: {self._format_checked_at(payload.get('checked_at'))}")
+        if not payload.get("cached") and not getattr(self, "_initialisation_summary", ""):
+            self.status_label.setText(f"Last checked: {self._format_checked_at(payload.get('checked_at'))}")
 
     def update_lifecycle_status(self, payload: dict) -> None:
         """Render Automaton health and lifecycle values.
@@ -209,7 +210,17 @@ class PeripheralControllerStatusPanel(QWidget):
         self.automaton_row.update_status(
             ControllerStatus("Automaton", not shutdown, description)
         )
-        self.initialise_button.setEnabled(not shutdown)
+        operation = payload.get("initialisation") or {}
+        running = operation.get("state") == "running"
+        self.initialise_button.setEnabled(not shutdown and not running)
+        results = payload.get("initialisation_results", [])
+        failures = [f"{item['name'].replace('Peripheral ', '')}: {item.get('error') or item['state']}"
+                    for item in results if item["state"] != "ready"]
+        if running:
+            self.status_label.setText(f"Initialising: {operation.get('message', '')}")
+        elif failures:
+            self.status_label.setText("Initialization incomplete\n" + "\n".join(failures))
+        self._initialisation_summary = "\n".join(failures)
         self.stop_button.setEnabled(not shutdown)
         self.shutdown_button.setEnabled(not shutdown)
         self.refresh_button.setEnabled(True)
@@ -237,8 +248,9 @@ class PeripheralControllerStatusPanel(QWidget):
         details.append(
             f"initialised: {bool(item.get('is_initialised'))}, alive: {bool(item.get('is_alive'))}"
         )
-        if item.get("error"):
-            details.append(str(item["error"]))
+        for field in ("error", "warning", "cleanup_error"):
+            if item.get(field):
+                details.append(str(item[field]))
         return " | ".join(details)
 
     @staticmethod

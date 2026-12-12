@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any
+
+from evomachine.bindings.pvcam.peripheralcontroller import PVCAMPeripheralController
 
 import numpy as np
 
@@ -22,14 +23,12 @@ class PVCAMCamera(Camera):
     def __init__(
             self,
             image: ImageConfigType,
+            peripheral_ctrl: PVCAMPeripheralController,
             name: str = DEFAULT_NAME,
             default_exposure_time: float | int = 200,
             readout_mode: CameraReadoutMode | None = None,
             check_initialised: bool = True,
             check_alive: bool = True,
-            pvc_module: Any | None = None,
-            camera_class: Any | None = None,
-            camera: Any | None = None,
             frame_timeout_ms: int = 1000,
             exposure_mode: str = "Internal Trigger",
             readout_modes: list[CameraReadoutMode] | None = None,
@@ -51,12 +50,8 @@ class PVCAMCamera(Camera):
             If True, inherited public methods require successful initialise().
         check_alive
             If True, inherited public methods require the camera to report alive.
-        pvc_module
-            Optional injected pyvcam.pvc-compatible module.
-        camera_class
-            Optional injected pyvcam Camera-compatible class.
-        camera
-            Optional already-created camera object.
+        peripheral_ctrl
+            Controller owning the PVCAM SDK and opened camera.
         frame_timeout_ms
             Timeout passed to camera.get_frame().
         exposure_mode
@@ -72,9 +67,9 @@ class PVCAMCamera(Camera):
             raise TypeError(f"PVCAMCamera.__init__: frame_timeout_ms must be int, received {type(frame_timeout_ms)}.")
         if frame_timeout_ms <= 0:
             raise ValueError(f"PVCAMCamera.__init__: frame_timeout_ms must be positive, received {frame_timeout_ms}.")
-        self.pvc_module: Any | None = pvc_module
-        self.camera_class: Any | None = camera_class
-        self.camera: Any | None = camera
+        if not isinstance(peripheral_ctrl, PVCAMPeripheralController):
+            raise TypeError("PVCAMPeripheralController is required")
+        self.peripheral_ctrl = peripheral_ctrl
         self.frame_timeout_ms: int = frame_timeout_ms
         self.exposure_mode: str = exposure_mode
         self.readout_modes: list[CameraReadoutMode] = (
@@ -104,20 +99,14 @@ class PVCAMCamera(Camera):
         bool
             True when a camera object is available.
         """
-        if self.pvc_module is None:
-            from pyvcam import pvc
-
-            self.pvc_module = pvc
-        if self.camera_class is None:
-            from pyvcam.camera import Camera as PyvcamCamera
-
-            self.camera_class = PyvcamCamera
-        self.pvc_module.init_pvcam()
-        if self.camera is None:
-            self.camera = next(self.camera_class.detect_camera())
-        self.camera.open()
+        if not self.peripheral_ctrl.is_initialised() or not self.peripheral_ctrl.is_alive():
+            return False
         self.camera.exp_mode = self.exposure_mode
-        return self.camera is not None
+        return True
+
+    @property
+    def camera(self):
+        return self.peripheral_ctrl.camera
 
     def _finalise(self, force: bool = False) -> None:
         """
@@ -133,10 +122,7 @@ class PVCAMCamera(Camera):
         -------
         None
         """
-        if self.camera is not None:
-            self.camera.close()
-        if self.pvc_module is not None:
-            self.pvc_module.uninit_pvcam()
+        return
 
     def _check_is_alive(self) -> bool:
         """
@@ -151,7 +137,7 @@ class PVCAMCamera(Camera):
         bool
             True when camera is not None.
         """
-        return self.camera is not None
+        return self.peripheral_ctrl.is_alive()
 
     def _stop(self) -> None:
         """

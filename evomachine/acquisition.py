@@ -183,6 +183,7 @@ class FrameAcquisitionManager:
         metadata_items = self._normalise_frame_metadata(frame_metadata=frame_metadata)
         self._validate_frame_metadata_fov(frame_metadata=metadata_items)
         settings = self._normalise_settings(settings=settings)
+        self._validate_requested_devices(metadata_items, settings)
         previous_led_states = self._capture_led_states() if settings.restore_leds_after else {}
         frames: list[np.ndarray] = []
         saved_paths: list[Path | None] = []
@@ -349,7 +350,7 @@ class FrameAcquisitionManager:
         -------
         None
         """
-        actions = [("LED manager", self.led_manager.disable_led)]
+        actions = [("LED manager", self._disable_ready_leds)]
         if self.dmd is not None and self._device_is_initialised(self.dmd):
             actions.append(("DMD", self.dmd.display_none))
         if self._device_is_initialised(self.camera):
@@ -375,6 +376,7 @@ class FrameAcquisitionManager:
         try:
             return bool(is_initialised())
         except Exception:
+            logger.exception("Device readiness query failed during stop; attempting to stop the device anyway.")
             return True
 
     @staticmethod
@@ -537,6 +539,8 @@ class FrameAcquisitionManager:
         if frame_metadata.leds is not None:
             for led_type, brightness in frame_metadata.leds.items():
                 self.led_manager.set_led(led_type=led_type, brightness=brightness)
+        if self.stage is not None:
+            frame_metadata.coordinate = self.stage.get_coordinates(query_hardware=True).copy()
         frame_metadata.execution_time = now()
         frame_metadata.acquisition_monotonic = time.monotonic()
         frame = self.camera.get_frame(normalise=settings.normalise)
@@ -548,6 +552,46 @@ class FrameAcquisitionManager:
         saved_path = self.file_manager.save_frame(frame=frame, frame_metadata=frame_metadata)
         logger.debug("FrameAcquisitionManager: saved frame to %s.", saved_path)
         return frame, saved_path
+
+    def _validate_requested_devices(self, metadata_items, settings) -> None:
+        """Reject unavailable dependencies before changing illumination or position."""
+        devices = [self.camera]
+        for metadata in metadata_items:
+            if metadata.filter_wheel is not None and self.filter_wheel is not None:
+                devices.append(self.filter_wheel)
+            for led in metadata.leds or {}:
+                source = getattr(self.led_manager, "_led_to_source", {}).get(led)
+                if source is not None:
+                    devices.append(source)
+        if self.dmd is not None and (settings.illuminate_dmd or settings.clear_dmd_after):
+            devices.append(self.dmd)
+        for device in {id(item): item for item in devices}.values():
+            check = getattr(device, "is_initialised", None)
+            if callable(check) and not check():
+                raise RuntimeError(f"{device.name} is not initialised")
+            alive = getattr(device, "is_alive", None)
+            if callable(alive) and not alive():
+                raise RuntimeError(f"{device.name} is not alive")
+
+    def _led_available(self, led) -> bool:
+        source = getattr(self.led_manager, "_led_to_source", {}).get(led)
+        return source is None or source.is_initialised()
+
+    def _disable_ready_leds(self) -> None:
+        sources = getattr(self.led_manager, "led_sources", None)
+        if sources is None:
+            self.led_manager.disable_led()
+            return
+        errors = []
+        for source in sources:
+            if not source.is_initialised():
+                continue
+            try:
+                source.disable_led()
+            except Exception as error:
+                errors.append(f"{source.name}: {error}")
+        if errors:
+            raise RuntimeError("LED cleanup failed: " + "; ".join(errors))
 
     def _capture_led_states(self) -> dict[LEDType, LedState]:
         """
@@ -568,7 +612,7 @@ class FrameAcquisitionManager:
             return {}
         return {
             led_type: get_led_state(led_type)
-            for led_type in get_available_leds()
+            for led_type in get_available_leds() if self._led_available(led_type)
         }
 
     def _cleanup(
@@ -593,7 +637,7 @@ class FrameAcquisitionManager:
         if settings.clear_dmd_after and self.dmd is not None:
             self.dmd.display_none()
         if settings.disable_leds_after:
-            self.led_manager.disable_led()
+            self._disable_ready_leds()
             return
         if settings.restore_leds_after:
             self._restore_led_states(previous_led_states=previous_led_states)
@@ -612,7 +656,7 @@ class FrameAcquisitionManager:
         None
         """
         if not previous_led_states:
-            self.led_manager.disable_led()
+            self._disable_ready_leds()
             return
         for led_type, state in previous_led_states.items():
             if state.is_on:

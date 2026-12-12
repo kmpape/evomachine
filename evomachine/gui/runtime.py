@@ -386,7 +386,7 @@ def build_hardware_automaton(settings: HardwareGuiRuntimeSettings | None = None)
     from evomachine.peripherals.dmd import DmdConfig, DmdFactory
     from evomachine.peripherals.filterwheel import FilterWheelConfig, FilterWheelFactory
     from evomachine.peripherals.leds import LedConfig, LedFactory, LedManager
-    from evomachine.peripherals.peripheralcontrollers import PeripheralControllerFactory, SerialPeripheralControllerConfig
+    from evomachine.peripherals.peripheralcontrollers import PeripheralControllerConfig, PeripheralControllerFactory, SerialPeripheralControllerConfig
     from evomachine.peripherals.stage import StageConfig, StageFactory
     from evomachine.projection import ProjectionManager
     from evomachine.softwarefocus import SoftwareFocus
@@ -394,40 +394,38 @@ def build_hardware_automaton(settings: HardwareGuiRuntimeSettings | None = None)
     from evomachine.types import FilterWheelType, LEDType
 
     settings = settings or HardwareGuiRuntimeSettings.from_env()
-    syncboard_port = _resolve_serial_port(settings.syncboard_port, settings.syncboard_hwid, "SyncBoard")
-    tiger_port = _resolve_serial_port(settings.tiger_port, settings.tiger_hwid, "ASI Tiger")
-    kwr103_port = (
-        _resolve_serial_port(settings.kwr103_port, settings.kwr103_hwid, "KWR103")
-        if settings.use_kwr103
-        else None
-    )
-
     syncboard_controller = PeripheralControllerFactory.create(
         SerialPeripheralControllerConfig(
             binding=BindingType.SYNCBOARD,
-            port=syncboard_port,
+            port=settings.syncboard_port,
+            hwid=settings.syncboard_hwid,
             initialise=False,
         ),
     )
     tiger_controller = PeripheralControllerFactory.create(
         SerialPeripheralControllerConfig(
             binding=BindingType.ASI_TIGER,
-            port=tiger_port,
+            port=settings.tiger_port,
+            hwid=settings.tiger_hwid,
             initialise=False,
         ),
         card_address_filter_wheel=settings.filter_card_address,
         stage_limits=settings.tiger_stage_limits,
     )
     kwr103_controller = None
-    if kwr103_port is not None:
+    if settings.use_kwr103:
         kwr103_controller = PeripheralControllerFactory.create(
             SerialPeripheralControllerConfig(
                 binding=BindingType.KWR103,
-                port=kwr103_port,
+                port=settings.kwr103_port,
+                hwid=settings.kwr103_hwid,
                 initialise=False,
             ),
         )
 
+    camera_controller = PeripheralControllerFactory.create(
+        PeripheralControllerConfig(binding=BindingType.MMC, initialise=False),
+    )
     camera = CameraFactory.create(
         CameraConfig(
             binding=BindingType.MMC,
@@ -440,6 +438,7 @@ def build_hardware_automaton(settings: HardwareGuiRuntimeSettings | None = None)
             sensor_pixel_size_um=6.5,
             objective_config=ObjectiveConfigTypeFactory.default_hardware(),
         ),
+        peripheral_controllers=camera_controller,
         camera_device=settings.camera_device,
         readout_mode_property=settings.readout_mode_property,
     )

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 from PyQt5.QtWidgets import (
     QGridLayout,
+    QHBoxLayout,
     QLabel,
     QPushButton,
     QVBoxLayout,
@@ -18,9 +21,11 @@ class CameraPanel(QWidget):
     def __init__(self, controller, parent: QWidget | None = None):
         super().__init__(parent)
         self.controller = controller
+        self.acquisition_ready = False
         self.devices_initialised = False
         self.strategy_running = False
         self._latest_status: dict = {}
+        self._exposure_dirty = False
         self.status_label = QLabel("Run Initialise Devices before using camera controls.")
         self.exposure_label = QLabel("exposure: -")
         self.image_label = QLabel("image: -")
@@ -29,7 +34,7 @@ class CameraPanel(QWidget):
 
         self.refresh_button = QPushButton("Refresh")
         self.configure_button = QPushButton("Configure")
-        self.set_exposure_button = QPushButton("Set Exposure")
+        self.set_exposure_button = QPushButton("Set")
         self.acquire_frame_button = QPushButton("Acquire Frame")
 
         buttons = QGridLayout()
@@ -37,8 +42,14 @@ class CameraPanel(QWidget):
         buttons.addWidget(self.configure_button, 0, 1)
         buttons.addWidget(self.acquire_frame_button, 1, 0, 1, 2)
 
+        exposure_row = QHBoxLayout()
+        exposure_row.addWidget(QLabel("Exposure (ms)"))
+        exposure_row.addWidget(self.exposure_input, stretch=1)
+        exposure_row.addWidget(self.set_exposure_button)
+
         layout = QVBoxLayout()
         layout.addWidget(self.status_label)
+        layout.addLayout(exposure_row)
         layout.addWidget(self.exposure_label)
         layout.addWidget(self.image_label)
         layout.addWidget(self.readout_label)
@@ -49,12 +60,13 @@ class CameraPanel(QWidget):
         self.refresh_button.clicked.connect(self.controller.refresh_camera)
         self.configure_button.clicked.connect(self._open_config_dialog)
         self.set_exposure_button.clicked.connect(self._set_exposure)
+        self.exposure_input.valueChanged.connect(self._mark_exposure_edited)
         self.acquire_frame_button.clicked.connect(self._acquire_frame)
         self.controller.camera_status_received.connect(self.update_status)
         self.controller.frame_received.connect(self.update_frame_status)
         self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
         self.controller.strategy_status_received.connect(self.update_strategy_status)
-        self.controller.response_error.connect(self._show_error)
+        self.controller.request_error.connect(self._request_error)
         self._sync_controls_enabled()
 
     @staticmethod
@@ -72,6 +84,10 @@ class CameraPanel(QWidget):
             return
         self.controller.set_camera_exposure(exposure=self.exposure_input.value())
 
+    def _mark_exposure_edited(self) -> None:
+        """Keep an unsent exposure edit when cached status arrives."""
+        self._exposure_dirty = True
+
     def _open_config_dialog(self) -> None:
         if not self.devices_initialised:
             self.status_label.setText("Run Initialise Devices before using camera controls.")
@@ -81,12 +97,7 @@ class CameraPanel(QWidget):
             fields=self._config_fields(),
             parent=self,
         )
-        if dialog.exec_() != dialog.Accepted:
-            return
-        exposure = dialog.values().get("exposure")
-        if isinstance(exposure, int | float):
-            self._set_exposure_value(float(exposure))
-            self._set_exposure()
+        dialog.exec_()
 
     def _acquire_frame(self) -> None:
         if not self.devices_initialised:
@@ -96,18 +107,22 @@ class CameraPanel(QWidget):
         self.controller.acquire_frame()
 
     def update_status(self, payload: dict) -> None:
-        self._latest_status = dict(payload)
+        self._latest_status.update(payload)
+        status = self._latest_status
         self.status_label.setText(
-            f"initialised: {payload.get('is_initialised')}, alive: {payload.get('is_alive')}"
+            f"initialised: {status.get('is_initialised')}, alive: {status.get('is_alive')}"
         )
-        exposure = payload.get("exposure")
-        default_exposure = payload.get("default_exposure")
+        exposure = status.get("exposure")
+        default_exposure = status.get("default_exposure")
         self.exposure_label.setText(f"exposure: {exposure} ms, default: {default_exposure} ms")
-        image_shape = payload.get("image_shape")
-        self.image_label.setText(f"image: {image_shape}, dtype: {payload.get('dtype')}")
-        self.readout_label.setText(f"readout: {payload.get('readout_mode') or '-'}")
+        image_shape = status.get("image_shape")
+        self.image_label.setText(f"image: {image_shape}, dtype: {status.get('dtype')}")
+        self.readout_label.setText(f"readout: {status.get('readout_mode') or '-'}")
         if isinstance(exposure, int | float):
-            self._set_exposure_value(float(exposure))
+            if exposure == self.exposure_input.value():
+                self._exposure_dirty = False
+            if not self._exposure_dirty:
+                self._set_exposure_value(float(exposure))
 
     def update_frame_status(self, payload: dict) -> None:
         self.status_label.setText("Frame acquired.")
@@ -116,7 +131,8 @@ class CameraPanel(QWidget):
         )
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self.acquisition_ready = hardware_available(payload, "acquisition")
+        self.devices_initialised = hardware_available(payload, "camera")
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()
@@ -138,6 +154,7 @@ class CameraPanel(QWidget):
             self.acquire_frame_button,
         ):
             widget.setEnabled(manual_controls_enabled)
+        self.acquire_frame_button.setEnabled(self.acquisition_ready and not self.strategy_running)
         self.refresh_button.setEnabled(self.devices_initialised)
 
     def _set_exposure_value(self, exposure: float) -> None:
@@ -145,22 +162,15 @@ class CameraPanel(QWidget):
         self.exposure_input.setValue(exposure)
         self.exposure_input.blockSignals(was_blocked)
 
-    def _show_error(self, error: str) -> None:
+    def _request_error(self, command, error: str) -> None:
+        if not (getattr(command, "value", str(command)).startswith("camera.")
+                or getattr(command, "value", command) == "acquisition.take_frame"):
+            return
         if self.status_label.text().startswith("Acquiring frame"):
             self.status_label.setText(error)
 
     def _config_fields(self) -> list[ConfigFieldSpec]:
         return [
-            ConfigFieldSpec(
-                "Exposure ms",
-                "exposure",
-                self.exposure_input.value(),
-                kind="float",
-                minimum=0.1,
-                maximum=600000.0,
-                decimals=1,
-                single_step=10.0,
-            ),
             ConfigFieldSpec(
                 "Default exposure ms",
                 "default_exposure",

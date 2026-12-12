@@ -400,3 +400,49 @@ def test_stage_rejects_relative_fov_move_beyond_configured_bounds() -> None:
 
     with pytest.raises(ValueError, match="out of bounds"):
         stage.move((FovDirectionType.RIGHT, 1))
+
+
+def test_tiger_strategy_motion_wait_queries_commanded_axes_only(monkeypatch):
+    from asitiger.status import Status
+    from types import SimpleNamespace
+
+    stage = make_tiger_stage()
+    tiger = stage.tiger
+    polls = []
+    normal_waits = []
+    responses = iter([[Status.BUSY, Status.IDLE],
+                      [SimpleNamespace(status=Status.IDLE), SimpleNamespace(status=Status.IDLE)]])
+
+    def rdstat(axes):
+        polls.append(axes)
+        return next(responses)
+
+    monkeypatch.setattr(tiger, "rdstat", rdstat)
+    monkeypatch.setattr(tiger, "wait_until_idle", lambda **kwargs: normal_waits.append(kwargs))
+    monkeypatch.setattr("evomachine.bindings.asitiger.stage.time.sleep", lambda seconds: None)
+    with stage.motion_only_wait():
+        stage.move(Coordinate(10, 20, None))
+    assert polls == [["X", "Y"], ["X", "Y"]]
+    assert normal_waits == []
+    stage.move(Coordinate(30, 40, None))
+    assert len(normal_waits) == 1
+
+
+def test_tiger_strategy_axis_wait_is_cancellable_and_restores_default(monkeypatch):
+    import threading
+    from asitiger.status import Status
+    from evomachine.peripherals.stage import StageMovementCancelled
+
+    stage = make_tiger_stage()
+    event = threading.Event()
+
+    def rdstat(axes):
+        event.set()
+        return [Status.BUSY] * len(axes)
+
+    monkeypatch.setattr(stage.tiger, "rdstat", rdstat)
+    with pytest.raises(StageMovementCancelled):
+        with stage.motion_only_wait(event):
+            stage.move(Coordinate(10, 20, None))
+    assert not stage._motion_only_wait
+    assert stage._motion_wait_stop_event is None

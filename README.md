@@ -130,3 +130,32 @@ data_dir = "/scratch/$USER/microscope-data"
 
 The user file overrides the machine file. If neither exists, the repository
 root is used for compatibility. See [System overview](docs/user/overview.md#runtime-data).
+
+### Hardware initialization and recovery
+
+The GUI's **(Re)initialise** button connects controllers and then initializes
+available devices. Each attempt reports ready, failed, and blocked components.
+A missing controller does not prevent independent devices from being used. Fix
+the connection and click **(Re)initialise** again: healthy connections stay open,
+failed connections are recreated, and their devices are configured again.
+Initialization runs in the background; its progress and errors appear in the
+controller status dock. Controller labels omit “Peripheral” for compactness.
+
+Micro-Manager and PVCAM cameras now require explicit peripheral controllers,
+matching the other device factories:
+
+```python
+controller = PeripheralControllerFactory.create(
+    PeripheralControllerConfig(binding=BindingType.MMC, initialise=False)
+)
+camera = CameraFactory.create(camera_config, peripheral_controllers=controller)
+controller.initialise()
+camera.initialise()
+```
+
+Use `BindingType.PVCAM` for PVCAM. Inject SDK objects/factories into the controller,
+rather than the camera. The controller owns connection cleanup; finalize the
+camera and shut down its controller when finished. Closing the MMC controller
+releases client connections without shutting down the Micro-Manager application.
+Transport waits have finite timeouts; native vendor SDK calls cannot be forcibly
+cancelled by the GUI's background operation thread.

@@ -189,6 +189,14 @@ class CentralVisualWorkspace:
         qt_viewer.addWidget(self.metadata_strip)
         qt_viewer.setCollapsible(qt_viewer.indexOf(self.display_tabs), False)
         qt_viewer.setCollapsible(qt_viewer.indexOf(self.metadata_strip), False)
+        from evomachine.gui.pixel_axes import PixelAxes
+
+        self.pixel_axes = PixelAxes(
+            qt_viewer.canvas, self.viewer,
+            lambda: self.microscope_layer if self.display_tabs.currentIndex() == 0
+            else self.dmd_layer,
+            qt_viewer._welcome_widget,
+        )
 
     def _connect_controller(self) -> None:
         """Connect shared controller responses to central display updates."""
@@ -306,7 +314,7 @@ class CentralVisualWorkspace:
         Args:
             payload: Existing DMD status response.
         """
-        self.last_dmd_payload = dict(payload)
+        self.last_dmd_payload = {**(self.last_dmd_payload or {}), **payload}
         preview = array_from_preview_payload(payload.get("preview"))
         if preview is not None:
             self.update_dmd_pattern(preview)
@@ -323,6 +331,8 @@ class CentralVisualWorkspace:
         stack_preview = stack_from_preview_payload(payload.get("stack_preview"))
         if stack_preview is not None:
             self.update_last_stack(stack_preview)
+            if payload.get("kind") == "software_focus_stack":
+                self.display_tabs.setCurrentIndex(0)
             return
         preview = array_from_preview_payload(payload.get("preview"))
         if preview is not None:

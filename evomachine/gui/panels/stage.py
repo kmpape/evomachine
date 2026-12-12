@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (
     QGridLayout,
@@ -54,6 +56,8 @@ class StagePanel(QWidget):
         self.stop_button = QPushButton("Stop")
         self.origin_button = QPushButton("Return to Origin")
         self.origin_button.setToolTip("Move the stage to Tiger coordinates XYZ = 0.")
+        self.zero_button = QPushButton("Zero Stage")
+        self.zero_button.setToolTip("Set the current position to XYZ = 0 without moving the stage.")
         self.configure_button = QPushButton("Configure")
         self.movement_poll_timer = QTimer(self)
         self.movement_poll_timer.setInterval(250)
@@ -82,7 +86,8 @@ class StagePanel(QWidget):
         buttons = QGridLayout()
         buttons.addWidget(self.refresh_button, 0, 0)
         buttons.addWidget(self.stop_button, 0, 1)
-        buttons.addWidget(self.configure_button, 1, 0, 1, 2)
+        buttons.addWidget(self.zero_button, 1, 0, 1, 2)
+        buttons.addWidget(self.configure_button, 2, 0, 1, 2)
 
         fov_buttons = QGridLayout()
         for label, direction, row, column in self.FOV_DIRECTIONS:
@@ -112,6 +117,7 @@ class StagePanel(QWidget):
         self.absolute_move_button.clicked.connect(self._move_absolute)
         self.stop_button.clicked.connect(self.controller.stop_stage)
         self.origin_button.clicked.connect(self._return_to_origin)
+        self.zero_button.clicked.connect(self.controller.zero_stage_coordinates)
         self.configure_button.clicked.connect(self._open_config_dialog)
         self.controller.stage_coordinates_received.connect(self.update_coordinates)
         self.controller.stage_status_received.connect(self.update_status)
@@ -262,7 +268,7 @@ class StagePanel(QWidget):
         )
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self.devices_initialised = hardware_available(payload, "stage")
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()
@@ -299,6 +305,7 @@ class StagePanel(QWidget):
         self.z_input.setEnabled(z_controls_enabled)
         self.absolute_z_input.setEnabled(z_controls_enabled)
         self.origin_button.setEnabled(z_controls_enabled)
+        self.zero_button.setEnabled(manual_controls_enabled)
         self.configure_button.setEnabled(self.devices_initialised and not self.strategy_running)
         self.refresh_button.setEnabled(self.devices_initialised and not self.movement_running)
         self.stop_button.setEnabled(self.devices_initialised and not self.strategy_running)

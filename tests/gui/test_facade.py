@@ -59,10 +59,14 @@ class FakePeripheralController:
         self.initialise_count = 0
         self.shutdown_count = 0
 
-    def initialise(self):
+    def initialise(self, force=False):
         self.initialise_count += 1
         self.initialised = True
         self.alive = True
+
+    def reinitialise(self, force=False):
+        self.shutdown()
+        self.initialise()
 
     def shutdown(self):
         self.shutdown_count += 1
@@ -120,6 +124,9 @@ class FakeStage:
 
     def stop(self):
         self.stop_count += 1
+
+    def zero_coordinates(self):
+        self.coordinate = Coordinate(0, 0, 0)
 
 class FakeLedManager:
     def __init__(self):
@@ -425,7 +432,11 @@ class FakeSoftwareFocus:
             curve_status=FocusCurveType.HAS_GLOBAL_MAXIMUM,
             best_coordinate=Coordinate(1, 2, 4),
             previous_coordinate=Coordinate(1, 2, 3),
-            scans=(SimpleNamespace(z_coordinates=np.asarray([-5, 0, 5])),),
+            scans=(SimpleNamespace(
+                z_coordinates=np.asarray([-5, 0, 5]),
+                focus_scores=np.asarray([1.0, 3.0, 1.0]), selected_z=0.0,
+                display_stack=np.zeros((3, 4, 5), dtype=np.uint16),
+            ),),
         )
         self.last_result = result
         return result
@@ -1169,6 +1180,64 @@ def test_facade_returns_stage_to_origin() -> None:
     assert operation["result"]["coordinate"] == {"x": 0, "y": 0, "z": 0, "channel_id": 0}
 
 
+def test_facade_zeroes_stage_without_moving_it() -> None:
+    automaton = FakeAutomaton()
+    stage = automaton.focus_nav.stage
+    stage.move = lambda *args, **kwargs: pytest.fail("Zero must not move the stage")
+    facade = AutomatonGuiFacade(automaton)
+    response = facade.handle(GuiRequest(command=GuiCommandType.STAGE_ZERO_COORDINATES))
+    assert response.ok, response.error
+    assert response.payload["coordinate"] == {"x": 0, "y": 0, "z": 0, "channel_id": 0}
+    automaton.strategy_started = True
+    response = facade.handle(GuiRequest(command=GuiCommandType.STAGE_ZERO_COORDINATES))
+    assert not response.ok
+
+
+@pytest.mark.parametrize("kind", ["initialisation", "stage_movement"])
+def test_cached_controller_status_tracks_failure_and_recovery_during_operations(monkeypatch, kind):
+    from evomachine.gui.protocol import RESPONSIVE_READ_COMMANDS
+
+    automaton = FakeAutomaton()
+    controller = VirtualPeripheralController(name="Test controller")
+    controller.initialise()
+    automaton.acq_mngr.camera.peripheral_ctrl = controller
+    facade = AutomatonGuiFacade(automaton)
+    # Establish a healthy snapshot; subsequent cached reads must see newer state.
+    facade.gui_controller_status_payload()
+    cancel = threading.Event()
+    facade.gui_operations.start(kind, lambda *_: cancel.wait(2))
+    probes = []
+
+    def failed_probe():
+        probes.append(1)
+        raise TimeoutError("Device stopped responding")
+
+    try:
+        monkeypatch.setattr(controller, "_check_is_alive", failed_probe)
+        assert not controller.is_alive()
+        assert GuiCommandType.CONTROLLER_CACHED_STATUS in RESPONSIVE_READ_COMMANDS
+        for _ in range(2):
+            response = facade.handle(GuiRequest(command=GuiCommandType.CONTROLLER_CACHED_STATUS))
+            assert response.ok, response.error
+            entry = next(item for item in response.payload["controllers"] if item["name"] == controller.name)
+            assert not entry["connected"]
+            assert entry["error"] == "TimeoutError: Device stopped responding"
+        assert len(probes) == 1
+        monkeypatch.setattr(controller, "_check_is_alive", lambda: True)
+        assert controller.is_alive()
+        response = facade.handle(GuiRequest(command=GuiCommandType.CONTROLLER_CACHED_STATUS))
+        entry = next(item for item in response.payload["controllers"] if item["name"] == controller.name)
+        assert entry["connected"]
+        assert entry["error"] is None
+        controller.shutdown()
+        response = facade.handle(GuiRequest(command=GuiCommandType.CONTROLLER_CACHED_STATUS))
+        entry = next(item for item in response.payload["controllers"] if item["name"] == controller.name)
+        assert not entry["connected"] and not entry["is_initialised"]
+    finally:
+        cancel.set()
+        facade.gui_operations.wait_for_completion(kind, timeout=2)
+
+
 def test_facade_initialise_devices_initialises_controllers_first() -> None:
     automaton = FakeAutomaton(devices_initialised=False)
     shared_controller = automaton.acq_mngr.camera.peripheral_ctrl
@@ -1180,6 +1249,8 @@ def test_facade_initialise_devices_initialises_controllers_first() -> None:
     facade = AutomatonGuiFacade(automaton)
 
     response = facade.handle(GuiRequest(command=GuiCommandType.INITIALISE_DEVICES))
+    assert facade.gui_operations.wait_for_completion("initialisation", timeout=5)
+    response = facade.handle(GuiRequest(command=GuiCommandType.INITIALISATION_STATUS))
 
     assert response.ok
     assert automaton.devices_initialised is True
@@ -1212,6 +1283,8 @@ def test_facade_initialise_devices_keeps_optional_status_failures_as_warnings(mo
     )
 
     response = facade.handle(GuiRequest(command=GuiCommandType.INITIALISE_DEVICES))
+    assert facade.gui_operations.wait_for_completion("initialisation", timeout=5)
+    response = facade.handle(GuiRequest(command=GuiCommandType.INITIALISATION_STATUS))
 
     assert response.ok
     assert automaton.devices_initialised is True
@@ -1897,6 +1970,25 @@ def test_facade_rejects_software_focus_request_before_devices_initialised() -> N
     assert "Initialise devices before using software focus controls" in response.error
 
 
+def test_gui_request_timeout_keeps_failure_details_without_traceback(caplog, monkeypatch):
+    import logging
+    facade = AutomatonGuiFacade(FakeAutomaton())
+    logger = logging.getLogger("evomachine.gui.facade")
+    monkeypatch.setattr(logger, "propagate", True)
+
+    def timeout(command, payload):
+        raise TimeoutError("ASI command '/' timed out: no response on /dev/ttyUSB0 within 1 seconds.")
+
+    monkeypatch.setattr(facade, "gui_handle_payload", timeout)
+    with caplog.at_level(logging.WARNING, logger=logger.name):
+        response = facade.handle(GuiRequest(command=GuiCommandType.CAMERA_SET_EXPOSURE))
+    assert not response.ok
+    assert "TimeoutError:" in response.error and "/dev/ttyUSB0" in response.error
+    record = next(record for record in caplog.records if record.name == logger.name)
+    assert record.levelno == logging.WARNING and record.exc_info is None
+    assert GuiCommandType.CAMERA_SET_EXPOSURE.value in record.getMessage()
+
+
 def test_gui_z_stack_with_save_writes_one_file_on_virtual_microscope(tmp_path) -> None:
     """GUI 'Acquire Z Stack' with Save on writes one stack file (issue #96)."""
     import re
@@ -1906,6 +1998,9 @@ def test_gui_z_stack_with_save_writes_one_file_on_virtual_microscope(tmp_path) -
     automaton = build_virtual_automaton()
     facade = AutomatonGuiFacade(automaton)
     assert facade.handle(GuiRequest(command=GuiCommandType.INITIALISE_DEVICES)).ok
+    initialisation = wait_for_operation(facade, "initialisation", timeout=5.0)
+    assert initialisation["state"] == "completed", initialisation
+    assert initialisation["result"]["devices_initialised"], initialisation
     assert facade.handle(GuiRequest(
         command=GuiCommandType.ACQUISITION_SET_DIRECTORY, payload={"directory": str(tmp_path)},
     )).ok

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from typing import Any
+from contextlib import nullcontext
+
+from syncboard.command import Command
 
 from syncboard.syncboardcontroller import SyncBoardController
 
@@ -16,6 +19,8 @@ class SyncBoardPeripheralController(SerialPeripheralController):
     Device bindings should receive this controller and access the shared
     SyncBoard connection through the syncboard attribute.
     """
+
+    _backend_attribute = "syncboard"
 
     DEFAULT_NAME = "SyncBoard Peripheral Controller"
     DEFAULT_HWID = "16C0:0483"
@@ -53,20 +58,39 @@ class SyncBoardPeripheralController(SerialPeripheralController):
         return self.syncboard
 
     def _initialise(self, force: bool = False) -> bool:
+        self._ensure_connection()
+        if force:
+            self.syncboard.disable_system()
         self.syncboard.initialise(force_init=force)
         return self.syncboard.is_initialised()
 
     def _check_is_alive(self) -> bool:
+        if self.syncboard is None:
+            return False
         connection = getattr(self.syncboard, "connection", None)
         serial_connection = getattr(connection, "connection", None)
         is_open = getattr(serial_connection, "is_open", None)
-        if isinstance(is_open, bool):
-            return is_open
-        return connection is not None
+        if isinstance(is_open, bool) and not is_open:
+            return False
+        if connection is None:
+            return False
+        probe = getattr(connection, "send_command", None)
+        if not callable(probe):
+            return bool(is_open)
+        # readDI reads an input without changing outputs or system configuration.
+        # Bypass the SDK's automatic reconnect loop during a status check.
+        with getattr(self.syncboard, "_lock", nullcontext()):
+            responses = probe(Command.format(Command.READ_DI, 1), wait_time=0.05)
+        return any(response.strip() in {"$readDI/0#%", "$readDI/1#%"}
+                   for response in responses)
 
     def _stop(self) -> None:
+        if self.syncboard is None:
+            return
         self.syncboard.disable_system()
 
     def _before_disconnect(self, force: bool = False) -> None:
+        if self.syncboard is None:
+            return
         if self.syncboard.is_initialised():
             self.syncboard.finalise()

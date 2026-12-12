@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import asdict
+
 from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +17,7 @@ from evomachine.gui.protocol import (
     GuiRequest,
     GuiResponse,
 )
-from evomachine.gui.image_payloads import array_to_preview_payload
+from evomachine.gui.image_payloads import IMAGE_TRANSPORT_SOCKET_TIFF, array_to_preview_payload
 from evomachine.gui.autostrat_config import AutoStratModelConfig
 from evomachine.gui.operations import GuiOperationManager
 from evomachine.gui.focus import FocusGuiState, reference_status, software_payload
@@ -46,6 +48,12 @@ class AutomatonGuiFacade:
         self._last_strategy_frame_sequence: int = 0
         self._last_strategy_projection_sequence: int = 0
         self.gui_operations = GuiOperationManager()
+        self._initialisation_results = []
+        self._attempted_controllers = set()
+        self._controller_snapshot = {"controllers": []}
+        self._last_dmd_pattern_state = None
+        self._cached_dmd_display_state = None
+        self._cached_dmd_display_payload: dict[str, Any] = {}
         self.focus_state = FocusGuiState(self)
         # Generation has no hardware access and must not lock out microscope controls.
         self.strategy_generation = GuiOperationManager()
@@ -58,24 +66,26 @@ class AutomatonGuiFacade:
 
     def handle(self, request: GuiRequest) -> GuiResponse:
         active_operation = self.gui_operations.active()
+        if active_operation is not None and active_operation["kind"] == "initialisation":
+            allowed = {GuiCommandType.PING, GuiCommandType.CONTROLLER_STATUS,
+                       GuiCommandType.CONTROLLER_CACHED_STATUS,
+                       GuiCommandType.INITIALISATION_STATUS, GuiCommandType.LOGS_RECENT,
+                       GuiCommandType.SOFTWARE_FOCUS_LATEST_STACK,
+                       GuiCommandType.STOP, GuiCommandType.SHUTDOWN}
+            if request.command not in allowed:
+                return self._reject_request(request, "Device initialisation is running.")
         if (
                 active_operation is not None
                 and request.command in MUTATING_COMMANDS
                 and request.command not in _OPERATION_SAFE_MUTATING_COMMANDS
         ):
-            return GuiResponse(
-                request_id=request.request_id,
-                ok=False,
-                error=(
-                    f"{request.command.value} is not allowed while "
-                    f"{active_operation['kind']} is running."
-                ),
+            return self._reject_request(
+                request, f"{request.command.value} is not allowed while "
+                f"{active_operation['kind']} is running.",
             )
         if self.gui_strategy_active() and self.gui_is_rejected_during_strategy(request.command):
-            return GuiResponse(
-                request_id=request.request_id,
-                ok=False,
-                error=f"{request.command.value} is not allowed while a strategy is running.",
+            return self._reject_request(
+                request, f"{request.command.value} is not allowed while a strategy is running."
             )
         log_command = request.command in MUTATING_COMMANDS or request.command in {
             GuiCommandType.STOP,
@@ -94,10 +104,18 @@ class AutomatonGuiFacade:
                 )
             return GuiResponse(request_id=request.request_id, ok=True, payload=payload)
         except Exception as error:
-            logger.exception("GUI command failed: %s.", request.command.value)
+            if isinstance(error, TimeoutError):
+                logger.warning("GUI command %s timed out: %s", request.command.value, error)
+            else:
+                logger.exception("GUI command failed: %s.", request.command.value)
             return GuiResponse(
                 request_id=request.request_id, ok=False, error=f"{type(error).__name__}: {error}"
             )
+
+    @staticmethod
+    def _reject_request(request: GuiRequest, message: str) -> GuiResponse:
+        logger.warning("GUI command rejected: %s: %s", request.command.value, message)
+        return GuiResponse(request_id=request.request_id, ok=False, error=message)
 
     def gui_strategy_active(self) -> bool:
         started = bool(self.automaton.strategy_has_started())
@@ -200,8 +218,10 @@ class AutomatonGuiFacade:
 
     def gui_software_focus(self) -> Any:
         from copy import deepcopy
-        from evomachine.softwarefocus import SoftwareFocus, SquaredGradientScoringConfig
-        from evomachine.types import FocusScoringType
+        from evomachine.softwarefocus import (
+            MaximumFocusSelectionConfig, SoftwareFocus, SquaredGradientScoringConfig,
+        )
+        from evomachine.types import FocusScoringType, FocusSelectionType
         if self.focus_state.manual_software is None:
             base = self.gui_strategy_software_focus()
             if not isinstance(base, SoftwareFocus):
@@ -210,8 +230,13 @@ class AutomatonGuiFacade:
                 deepcopy(base.default_config),
                 cropping_boxes=(),
                 scoring=(FocusScoringType.SQUARED_GRAD_AVG, SquaredGradientScoringConfig()),
+                selection=(FocusSelectionType.MAXIMUM,
+                           deepcopy(base.default_config.selection[1])
+                           if base.default_config.selection[0] is FocusSelectionType.MAXIMUM
+                           else MaximumFocusSelectionConfig()),
             )
             self.focus_state.manual_software = SoftwareFocus(base.acquisition_manager, config)
+            self.focus_state.manual_software.process_events = self.focus_state.process_events
         return self.focus_state.manual_software
 
     def gui_strategy_software_focus(self) -> Any:
@@ -234,6 +259,10 @@ class AutomatonGuiFacade:
             "strategy_active": self.gui_strategy_active(),
             "stopped": bool(self.automaton.stopped()),
             "shutdown": bool(self.automaton.has_shutdown()),
+            "initialisation": self.gui_operations.status("initialisation"),
+            "initialisation_results": [asdict(item) for item in self._initialisation_results],
+            "device_readiness": self.gui_device_readiness(),
+            "operation_availability": self.gui_operation_availability(),
         }
 
     def gui_strategy_config(self) -> Any:
@@ -286,7 +315,10 @@ class AutomatonGuiFacade:
         ]
 
     def gui_controller_status_payload(self) -> dict[str, Any]:
-        return {
+        active = self.gui_operations.active()
+        if active is not None:
+            return self._controller_snapshot
+        self._controller_snapshot = {
             "controllers": [
                 self._gui_controller_entry_payload(
                     controller=entry["controller"], owners=entry["owners"]
@@ -295,15 +327,197 @@ class AutomatonGuiFacade:
             ],
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
+        return self._controller_snapshot
 
-    def gui_initialise_controllers(self) -> None:
-        """Initialise every peripheral controller used by configured devices."""
+    def gui_controller_cached_status_payload(self) -> dict[str, Any]:
+        """Read current recorded states even while a hardware operation owns connections."""
+        previous = self._controller_snapshot.get("controllers", [])
+        controllers = []
         for entry in self._gui_controller_entries():
             controller = entry["controller"]
-            initialise = getattr(controller, "initialise", None)
-            is_initialised, _error = self._safe_bool_call(controller.is_initialised)
-            if not is_initialised and callable(initialise):
-                initialise()
+            name = getattr(controller, "name", type(controller).__name__)
+            getter = getattr(controller, "get_cached_state", None)
+            if not callable(getter):
+                # Older external controllers can only expose their last explicit check.
+                cached = next((item for item in previous if item["name"] == name), None)
+                if cached is not None:
+                    controllers.append(cached)
+                continue
+            state = getter()
+            controllers.append({
+                "name": name,
+                "type": type(controller).__name__,
+                **asdict(state),
+                "connected": bool(state.is_initialised and state.is_alive),
+                "owners": entry["owners"],
+                "warning": getattr(controller, "warning", None),
+            })
+        return {"controllers": controllers, "cached": True,
+                "device_states": self.gui_cached_device_states_payload()}
+
+    def gui_cached_device_states_payload(self) -> dict[str, Any]:
+        """Expose recorded device state without querying any hardware."""
+        from evomachine.gui.request_map import gui_led_manager_status_payload
+
+        acq = getattr(self.automaton, "acq_mngr", None)
+        nav = getattr(self.automaton, "focus_nav", None)
+        readiness = self.gui_device_readiness()
+        initialisation = self.gui_operations.status("initialisation")
+        lifecycle = {
+            "devices_initialised": bool(self.automaton.devices_is_initialised()),
+            "device_readiness": readiness,
+            "operation_availability": self.gui_operation_availability(),
+            "stopped": bool(self.automaton.stopped()),
+            "shutdown": bool(self.automaton.has_shutdown()),
+            "strategy_active": self.gui_strategy_active(),
+            "initialisation": None if initialisation is None else {
+                key: value for key, value in initialisation.items() if key != "result"
+            },
+            "initialisation_results": [asdict(item) for item in self._initialisation_results],
+        }
+        states: dict[str, Any] = {"lifecycle": lifecycle}
+
+        def flags(role: str, device: Any) -> dict[str, Any]:
+            return {"cached": True, "is_initialised": bool(device.is_initialised()),
+                    "is_alive": readiness[role]}
+
+        leds = getattr(acq, "led_manager", None)
+        if leds is not None:
+            states.update(gui_led_manager_status_payload(self))
+        camera = getattr(acq, "camera", None)
+        if camera is not None:
+            states["camera"] = {**flags("camera", camera), "exposure": camera.get_exposure()}
+        wheel = getattr(acq, "filter_wheel", None)
+        if wheel is not None:
+            current = wheel.get_filter_wheel()
+            states["filter_wheel"] = {
+                **flags("filter_wheel", wheel),
+                "current_filter": {"name": getattr(current, "name", str(current)),
+                                   "value": getattr(current, "value", None)},
+                "available_filters": [{"name": item.name, "value": item.value}
+                                      for item in wheel.get_available_filters()],
+            }
+        dmd = getattr(acq, "dmd", None)
+        if dmd is not None:
+            states["dmd"] = {**flags("dmd", dmd), **self._gui_dmd_display_payload(dmd)}
+        autofocus = getattr(nav, "autofocus", None)
+        if autofocus is not None:
+            states["autofocus"] = {**flags("autofocus", autofocus),
+                                   "is_locked": getattr(autofocus, "last_known_locked", None)}
+        return states
+
+    def _gui_dmd_display_payload(self, dmd: Any) -> dict[str, Any]:
+        """Identify the applied pattern and encode its preview only when it changes."""
+        state = getattr(dmd, "last_display_state", None)
+        if state is None:
+            return {"last_pattern": self._last_dmd_pattern, "preview": self._last_dmd_preview}
+        if state is not self._cached_dmd_display_state:
+            if state is self._last_dmd_pattern_state:
+                pattern = self._last_dmd_pattern
+            elif not state.image.any():
+                pattern = "empty"
+            elif state.is_full_display:
+                pattern = "full_dmd"
+            else:
+                pattern = None
+            self._cached_dmd_display_payload = {
+                "last_pattern": pattern,
+                "is_full_display": bool(state.is_full_display),
+                "preview": array_to_preview_payload(state.image.T, transport=IMAGE_TRANSPORT_SOCKET_TIFF),
+            }
+            self._cached_dmd_display_state = state
+        return self._cached_dmd_display_payload
+
+    def gui_initialise_controllers(self, cancelled=lambda: False, progress=lambda *_: None):
+        """Try every independent controller and retain a result for each one."""
+        from evomachine.initialisation import InitialisationResult, invalidate_device
+        results = []
+        entries = self._gui_controller_entries()
+        for index, entry in enumerate(entries):
+            controller = entry["controller"]
+            name = getattr(controller, "name", type(controller).__name__)
+            progress(index / max(1, len(entries)), name)
+            if cancelled():
+                results.append(InitialisationResult(name, "blocked", "Initialization cancelled"))
+                continue
+            try:
+                healthy = controller.is_initialised() and controller.is_alive()
+            except TimeoutError as error:
+                logger.warning("Controller readiness query timed out before initialization: %s: %s", name, error)
+                healthy = False
+            except Exception:
+                logger.exception("Controller readiness query failed before initialization: %s", name)
+                healthy = False
+            if not healthy:
+                for source in self._gui_controller_sources():
+                    if getattr(source, "peripheral_ctrl", None) is controller:
+                        invalidate_device(source)
+            try:
+                if not healthy:
+                    if (id(controller) in self._attempted_controllers
+                            or getattr(controller, "initialisation_attempted", False)
+                            or controller.is_initialised()):
+                        controller.reinitialise(force=True)
+                    else:
+                        controller.initialise(force=True)
+                    self._attempted_controllers.add(id(controller))
+                results.append(InitialisationResult(name, "ready"))
+            except Exception as error:
+                if isinstance(error, TimeoutError):
+                    logger.warning("Controller initialization timed out: %s: %s", name, error)
+                else:
+                    logger.exception("Controller initialization failed: %s", name)
+                self._attempted_controllers.add(id(controller))
+                controller.last_error = f"{type(error).__name__}: {error}"
+                results.append(InitialisationResult(name, "failed", controller.last_error))
+        return results
+
+    def gui_device_readiness(self) -> dict[str, bool]:
+        """Read lifecycle flags without I/O while a background operation owns hardware."""
+        def ready(device):
+            if device is None:
+                return False
+            sources = getattr(device, "led_sources", None)
+            if sources is not None:
+                return bool(sources) and all(ready(source) for source in sources)
+            controller = getattr(device, "peripheral_ctrl", None)
+            controller_ready = controller is None or (
+                controller.is_initialised() and getattr(controller, "_is_alive", False))
+            return bool(controller_ready and callable(getattr(device, "is_initialised", None))
+                        and device.is_initialised())
+
+        acq = getattr(self.automaton, "acq_mngr", None)
+        nav = getattr(self.automaton, "focus_nav", None)
+        devices = {
+            "camera": getattr(acq, "camera", None),
+            "stage": getattr(nav, "stage", None),
+            "leds": getattr(acq, "led_manager", None),
+            "filter_wheel": getattr(acq, "filter_wheel", None),
+            "dmd": getattr(acq, "dmd", None),
+            "autofocus": getattr(nav, "autofocus", None),
+        }
+        # Preserve support for lightweight facade clients exposing cached devices.
+        for role, attr in {"camera": "_camera", "stage": "_stage", "leds": "_led_mngr",
+                           "filter_wheel": "_filt_wheel", "dmd": "_dmd", "autofocus": "_autofocus"}.items():
+            devices[role] = devices[role] or getattr(self.automaton, attr, None)
+        result = {role: ready(device) for role, device in devices.items()}
+        for source in getattr(devices["leds"], "led_sources", []):
+            for led in source.get_available_leds():
+                result[f"led:{led.name}"] = ready(source)
+        return result
+
+    def gui_operation_availability(self) -> dict[str, bool]:
+        if not callable(getattr(self.automaton, "_iter_peripherals", None)):
+            aggregate = bool(self.automaton.devices_is_initialised())
+            return dict.fromkeys(("camera", "stage", "leds", "filter_wheel", "dmd",
+                                  "autofocus", "acquisition", "software_focus", "strategy"), aggregate)
+        ready = self.gui_device_readiness()
+        # Acquisition metadata selects its LED/filter/DMD dependencies at request
+        # time. Keep the dialog available when the camera itself is usable.
+        return {**ready, "leds": any(value for key, value in ready.items() if key.startswith("led:")) or ready["leds"],
+                "acquisition": ready["camera"],
+                "software_focus": ready["camera"] and ready["stage"] and ready["leds"],
+                "strategy": bool(self.automaton.devices_is_initialised())}
 
     def gui_shutdown_controllers(self) -> None:
         """Shutdown every peripheral controller used by configured devices."""
@@ -429,7 +643,7 @@ class AutomatonGuiFacade:
             "calibration_files": self.gui_dmd_calibration_files_payload(
                 current_file=calibration_filename
             ),
-            "last_pattern": self._last_dmd_pattern,
+            **self._gui_dmd_display_payload(dmd),
             "preview": display_preview or self._last_dmd_preview,
             "custom_pattern": self._loaded_dmd_pattern,
         }
@@ -520,6 +734,7 @@ class AutomatonGuiFacade:
             if config is None
             else software_payload(config),
             "last_result": self._last_software_focus_result,
+            "has_latest_stack": self.focus_state.stack_snapshot() is not None,
             "camera_shape": list(software_focus.acquisition_manager.camera.image.shape),
         }
         if config is not None and config.selection[0].name == "REFERENCE_PROFILE":
@@ -554,6 +769,11 @@ class AutomatonGuiFacade:
             "failure_reason": getattr(result, "failure_reason", None),
             "recovery_attempted": bool(getattr(result, "recovery_attempted", False)),
             "reference_reset": bool(getattr(result, "reference_reset", False)),
+            "scan": None if not scans else {
+                "z": scans[-1].z_coordinates.tolist(),
+                "scores": scans[-1].focus_scores.tolist(),
+                "selected_z": scans[-1].selected_z,
+            },
         }
         self._last_software_focus_result = payload
         return payload
@@ -642,7 +862,9 @@ class AutomatonGuiFacade:
             "is_alive": is_alive,
             "connected": bool(is_initialised and is_alive),
             "owners": owners,
-            "error": initialised_error or alive_error,
+            "error": initialised_error or alive_error or getattr(controller, "last_error", None),
+            "warning": getattr(controller, "warning", None),
+            "cleanup_error": getattr(controller, "cleanup_error", None),
         }
 
     @staticmethod

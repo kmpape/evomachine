@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from evomachine.gui.protocol import GuiCommandType
+
 from math import isfinite
 from textwrap import fill
 
@@ -68,6 +70,7 @@ class FocusCurves(QWidget):
         if self.correlation is not None:
             self.correlation.clear()
         curve = payload.get("curve")
+        maximum = payload.get("maximum_scan")
         result = payload.get("result") or {}
         if curve:
             self.reference.plot(
@@ -85,6 +88,14 @@ class FocusCurves(QWidget):
         self.reference.set(
             xlabel="Relative Z (µm)", ylabel="Focus score", title="Reference profile"
         )
+        if "maximum_scan" in payload:
+            self.reference.set(xlabel="Stage Z (µm)", title="Maximum focus curve")
+            if maximum:
+                self.reference.plot(maximum["z"], maximum["scores"], "o-",
+                                    color=_MEASURED_COLOR, label="Measured")
+                if maximum.get("selected_z") is not None:
+                    self.reference.axvline(maximum["selected_z"], linestyle="--",
+                                           color=_SPLINE_COLOR, label="Selected Z")
         if self.correlation is not None:
             attempts = result.get("attempts") or ([dict(result, label="Latest")] if result else [])
             if attempts and attempts[-1].get("offsets") and not result.get("reference_reset"):

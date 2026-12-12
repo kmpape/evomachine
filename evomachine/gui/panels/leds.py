@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from evomachine.gui.panels.common import hardware_available
+
 import time
 
 from PyQt5.QtCore import QTimer
@@ -30,6 +32,9 @@ LED_GROUPS = (
     ("ASI Tiger", (LEDType.LED_OVERHEAD_TIGER,)),
     ("KWR103", (LEDType.LED_OVERHEAD,)),
 )
+
+# Temporary shared selection list until the backend exposes a machine LED catalogue.
+GUI_LED_TYPES = tuple(led for _group_name, leds in LED_GROUPS for led in leds)
 
 LED_LABELS = {
     LEDType.LED_385_NM: "385",
@@ -74,6 +79,8 @@ class LedManagerPanel(QWidget):
         self.brightness_inputs: dict[LEDType, NoWheelDoubleSpinBox] = {}
         self.available_leds: set[LEDType] = set()
         self._timed_led_stop_times: dict[LEDType, float] = {}
+        self._led_readiness = {}
+        self._last_known_states: dict[str, dict] = {}
         self.devices_initialised = False
         self.strategy_running = False
         self.state_label = QLabel("Run Initialise Devices before using LED controls.")
@@ -109,6 +116,7 @@ class LedManagerPanel(QWidget):
         self.controller.led_state_received.connect(self.update_state)
         self.controller.lifecycle_status_received.connect(self.update_lifecycle_status)
         self.controller.strategy_status_received.connect(self.update_strategy_status)
+        self.controller.request_error.connect(self._show_request_error)
 
     def _build_led_button_grid(self, led_types: tuple[LEDType, ...]) -> QGridLayout:
         grid = QGridLayout()
@@ -215,7 +223,8 @@ class LedManagerPanel(QWidget):
         self._update_status_label()
 
     def update_lifecycle_status(self, payload: dict) -> None:
-        self.devices_initialised = bool(payload.get("devices_initialised"))
+        self._led_readiness = payload.get("device_readiness", {})
+        self.devices_initialised = hardware_available(payload, "leds")
         if payload.get("shutdown"):
             self.devices_initialised = False
         self._sync_controls_enabled()
@@ -230,14 +239,15 @@ class LedManagerPanel(QWidget):
         manual_controls_enabled = self.devices_initialised and not self.strategy_running
         self.configure_button.setEnabled(manual_controls_enabled)
         for led_type, button in self.led_buttons.items():
-            is_available = self.devices_initialised and led_type in self.available_leds
-            is_enabled = manual_controls_enabled and led_type in self.available_leds
+            is_enabled = (manual_controls_enabled and led_type in self.available_leds
+                          and self._led_readiness.get(f"led:{led_type.name}", True))
             button.setEnabled(is_enabled)
             self.brightness_inputs[led_type].setEnabled(is_enabled)
-            if not is_available:
+            if led_type not in self.available_leds:
                 self._set_led_checked(led_type, False)
 
     def update_state(self, state: dict) -> None:
+        self._last_known_states[state["led"]] = dict(state)
         led_type = self._led_type_from_name(state.get("led"))
         if led_type in self.led_buttons:
             brightness = state.get("brightness")
@@ -275,6 +285,14 @@ class LedManagerPanel(QWidget):
                 selected, deadline
             ),
         )
+
+    def _show_request_error(self, command: object, error: str) -> None:
+        """Restore confirmed selections when a manual LED request fails."""
+        if getattr(command, "value", command) not in {"led.set", "led.disable", "led.disable_all"}:
+            return
+        for state in self._last_known_states.values():
+            self.update_state(state)
+        self.state_label.setText(error)
 
     def _refresh_timed_led_state(self, led_type: LEDType, stop_time: float) -> None:
         if self._timed_led_stop_times.get(led_type) != stop_time:

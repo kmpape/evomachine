@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 import socket
 import subprocess
@@ -9,10 +8,10 @@ from typing import Any
 
 import numpy as np
 
-from evomachine.config import DMD_WIDTH_HEIGHT
+from evomachine.config import DMD_WIDTH_HEIGHT, get_logger
 from evomachine.peripherals.peripheralcontrollers import SocketPeripheralController
 
-logger = logging.getLogger(__name__)
+logger = get_logger(name=__name__)
 
 HOST = "127.0.0.1"
 PORT = 12345
@@ -142,7 +141,7 @@ class EmDmdWindowPeripheralController(SocketPeripheralController):
             return True
         except ConnectionResetError as error:
             msg = f"Error connection test: {error}"
-            logger.error(msg)
+            logger.exception(msg)
             self.errors.append(msg)
             return False
 
@@ -162,7 +161,7 @@ class EmDmdWindowPeripheralController(SocketPeripheralController):
             return True
         except Exception as error:
             msg = f"Error initialising DMD socket backend: {error}"
-            logger.error(msg)
+            logger.exception(msg)
             self.errors.append(msg)
             return False
 

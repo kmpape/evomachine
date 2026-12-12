@@ -332,7 +332,8 @@ directly when using the Automaton programmatically.
 | `refocus_using_software_focus` | `True` | Run software focus before autofocus reinitialisation during recovery. |
 | `refocus_on_all_fovs` | `False` | Permit software recovery across every registered FoV. |
 | `max_refocus_trials` | `10` | Positive maximum recovery attempts. |
-| `out_of_focus_wait_s` | `10.0` | Non-negative delay after OUT_OF_FOCUS before checking lock. |
+| `out_of_focus_wait_s` | `60.0` | Maximum wait for CRISP K (feedback engaged, outside focus tolerance). Warn and continue if still K at timeout. |
+| `out_of_focus_poll_interval_s` | `2.0` | Positive interval between K status polls; each poll logs a warning with FoV ID and measured XYZ. |
 | `post_autofocus_wait_s` | `3.0` | Non-negative delay after autofocus initialise/lock. |
 | `post_move_wait_s` | `1.0` | Non-negative delay after move-time software focus. |
 | `toggle_autofocus_on_channel_change` | `True` | Unlock/refocus when consecutive FoVs use different focus channels. |

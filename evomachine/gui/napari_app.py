@@ -225,6 +225,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     import napari
+    from evomachine.gui.error_logging import install_gui_error_logging
+
+    disconnect_error_logging = install_gui_error_logging()
 
     from evomachine.gui.plugin import (
         ApplicationLogsDock,
@@ -264,7 +267,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         status_dock_widget=status_dock_widget,
     )
     prompt_autostrat_configuration(controls_dock.controller, controls_dock)
-    napari.run()
+    try:
+        napari.run()
+    finally:
+        disconnect_error_logging()
     return 0
 
 

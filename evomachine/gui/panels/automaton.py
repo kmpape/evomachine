@@ -16,7 +16,7 @@ class AutomatonPanel(QGroupBox):
         self.initialisation_label.setStyleSheet("color: #aab2bd;")
 
         self.ping_button = QPushButton("Ping")
-        self.initialise_button = QPushButton("Initialise")
+        self.initialise_button = QPushButton("(Re)initialise")
         self.stop_button = QPushButton("Stop")
         self.shutdown_button = QPushButton("Shutdown")
         self.shutdown_button.setToolTip("Terminal shutdown. Restart the GUI to reconnect afterwards.")
@@ -51,6 +51,11 @@ class AutomatonPanel(QGroupBox):
             f"strategy: {payload.get('strategy_active')}, stopped: {payload.get('stopped')}, "
             f"shutdown: {payload.get('shutdown')}"
         )
+        operation = payload.get("initialisation") or {}
+        if operation.get("state") == "running":
+            self.initialisation_label.setText(f"Initialising: {operation.get('message', '')}")
+            self.initialise_button.setEnabled(False)
+            return
         if payload.get("shutdown"):
             self.initialisation_label.setText("Automaton has shut down. Restart the GUI to reconnect.")
             self._set_controls_enabled(False)
@@ -58,7 +63,7 @@ class AutomatonPanel(QGroupBox):
             self.initialisation_label.setText("Devices initialised. Hardware controls are ready.")
             self._set_controls_enabled(True)
         else:
-            self.initialisation_label.setText("Run Initialise Devices before using hardware controls.")
+            self.initialisation_label.setText("Initialization incomplete. Check the controller results and retry.")
             self._set_controls_enabled(True)
 
     def _set_controls_enabled(self, enabled: bool) -> None:

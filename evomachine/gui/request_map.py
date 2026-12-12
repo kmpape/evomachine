@@ -393,6 +393,8 @@ def _standard_focus_config(facade, payload, base=None):
     values = {key: gui_bool_from_payload(payload, key, getattr(base, key)) for key in bool_fields}
     values.update(max_refocus_trials=int(payload.get("max_refocus_trials", base.max_refocus_trials)),
                   out_of_focus_wait_s=float(payload.get("out_of_focus_wait_s", base.out_of_focus_wait_s)),
+                  out_of_focus_poll_interval_s=float(payload.get(
+                      "out_of_focus_poll_interval_s", base.out_of_focus_poll_interval_s)),
                   post_autofocus_wait_s=float(payload.get("post_autofocus_wait_s", base.post_autofocus_wait_s)),
                   post_move_wait_s=float(payload.get("post_move_wait_s", base.post_move_wait_s)))
     values["default_fov_config"] = gui_fov_config_from_payload(
@@ -625,14 +627,26 @@ def gui_led_manager_status_payload(facade: Any) -> dict[str, Any]:
     }
 
 
-def gui_require_devices_initialised(facade: Any, control_name: str) -> None:
+def gui_require_devices_initialised(facade: Any, control_name: str, payload: dict | None = None) -> None:
     """Reject hardware commands before the automaton has initialised devices."""
-    if not facade.automaton.devices_is_initialised():
+    key = {"LED": "leds", "DMD": "dmd", "filter wheel": "filter_wheel",
+           "software focus": "software_focus"}.get(control_name, control_name)
+    if control_name == "LED" and payload and "led" in payload:
+        led = gui_led_type_from_payload(payload["led"])
+        readiness = facade.gui_device_readiness()
+        if f"led:{led.name}" in readiness:
+            if not readiness[f"led:{led.name}"]:
+                raise RuntimeError(f"Initialise devices before using {led.name} controls.")
+            return
+    availability = facade.gui_operation_availability()
+    # Compatibility for clients with no discoverable per-device graph.
+    if not availability.get(key, False):
         raise RuntimeError(f"Initialise devices before using {control_name} controls.")
 
 
 def gui_ping(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    return {"status": "ok", **facade.gui_status_payload(), **facade.gui_controller_status_payload()}
+    controllers = facade.gui_controller_status_payload()
+    return {"status": "ok", **facade.gui_status_payload(), **controllers}
 
 
 def gui_image_transport_probe(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -644,26 +658,74 @@ def gui_image_transport_probe(facade: Any, payload: dict[str, Any]) -> dict[str,
 
 
 def gui_initialise_devices(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    facade.gui_initialise_controllers()
-    facade.automaton.initialise_devices()
+    if facade.gui_strategy_active():
+        raise RuntimeError("Stop the strategy before initialising devices.")
+    # Capture a safe baseline before the worker owns the connections.
+    facade.gui_controller_status_payload()
+
+    def run(cancel, report):
+        controller_results = facade.gui_initialise_controllers(
+            cancel.is_set, lambda fraction, name: report(fraction / 2, name))
+        facade._initialisation_results = controller_results
+        if callable(getattr(facade.automaton, "_iter_peripherals", None)):
+            device_results = facade.automaton.initialise_devices(
+                cancelled=cancel.is_set,
+                progress=lambda fraction, name: report(0.5 + fraction / 2, name))
+        else:
+            facade.automaton.initialise_devices()
+            device_results = []
+        facade._initialisation_results = controller_results + device_results
+        failures = [item for item in facade._initialisation_results if item.state != "ready"]
+        message = "Initialization incomplete" if failures else "Devices initialised. Hardware controls are ready."
+        logger.info("%s: %d ready, %d failed/blocked", message,
+                    len(facade._initialisation_results) - len(failures), len(failures))
+        result = gui_initialisation_readback(facade, {})
+        result["initialisation_message"] = message
+        # Refresh while still holding exclusive hardware ownership.
+        result["controllers"] = [facade._gui_controller_entry_payload(
+            controller=entry["controller"], owners=entry["owners"])
+            for entry in facade._gui_controller_entries()]
+        facade._controller_snapshot = {"controllers": result["controllers"]}
+        return result
+
+    return {"operation": facade.gui_operations.start("initialisation", run), **facade.gui_status_payload()}
+
+
+def gui_initialisation_status(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    operation = facade.gui_operations.status("initialisation")
+    result = operation.get("result") if operation else None
+    return {**(result or {}), **facade.gui_status_payload(),
+            **facade.gui_controller_status_payload(), "operation": operation}
+
+
+def gui_initialisation_readback(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
     acq_mngr = getattr(facade.automaton, "acq_mngr", None)
     dmd = getattr(acq_mngr, "dmd", None)
     synchronise_display_state = getattr(dmd, "synchronise_display_state", None)
     if callable(synchronise_display_state):
         try:
             synchronise_display_state()
+        except TimeoutError as error:
+            logger.warning("GUI initialisation: DMD display-state readback timed out: %s", error)
         except Exception:
             logger.exception("GUI initialisation: DMD display-state readback failed.")
     response = {**facade.gui_status_payload(), **facade.gui_controller_status_payload()}
     warnings: list[str] = []
 
     def add_status(name: str, loader: Callable[[], dict[str, Any]]) -> None:
+        role = {"LEDs": "leds", "filter wheel": "filter_wheel", "DMD": "dmd",
+                "software focus": "software_focus"}.get(name, name)
+        if not facade.gui_operation_availability().get(role, False):
+            return
         try:
             response.update(loader())
         except Exception as error:
             message = f"{name}: {type(error).__name__}: {error}"
             warnings.append(message)
-            logger.exception("GUI initialisation: %s status readback failed.", name)
+            if isinstance(error, TimeoutError):
+                logger.warning("GUI initialisation: %s status readback timed out: %s", name, error)
+            else:
+                logger.exception("GUI initialisation: %s status readback failed.", name)
 
     focus_nav = getattr(facade.automaton, "focus_nav", None)
     if getattr(focus_nav, "stage", None) is not None:
@@ -695,6 +757,9 @@ def gui_stop(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
     active_operation = facade.gui_operations.active()
     if active_operation is not None:
         facade.gui_operations.cancel_active()
+        if active_operation["kind"] == "initialisation":
+            if not facade.gui_operations.wait_for_completion("initialisation", timeout=5.0):
+                raise RuntimeError("Initialization is stopping; wait for the current connection attempt.")
         if active_operation["kind"] == "autofocus_calibration":
             facade.gui_autofocus().mark_calibration_cancelled()
     facade.automaton.stop()
@@ -709,6 +774,9 @@ def gui_shutdown(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
     active_operation = facade.gui_operations.active()
     if active_operation is not None:
         facade.gui_operations.cancel_active()
+        if active_operation["kind"] == "initialisation":
+            if not facade.gui_operations.wait_for_completion("initialisation", timeout=5.0):
+                raise RuntimeError("Initialization is stopping; wait for the current connection attempt.")
         if active_operation["kind"] == "autofocus_calibration":
             facade.gui_autofocus().mark_calibration_cancelled()
         try:
@@ -743,6 +811,10 @@ def gui_shutdown(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
 def gui_controller_status(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
     return facade.gui_controller_status_payload()
+
+
+def gui_controller_cached_status(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    return facade.gui_controller_cached_status_payload()
 
 
 def gui_fov_initialise(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -850,6 +922,13 @@ def gui_stage_move_fov(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
     target = gui_camera_fov_move_coordinate(stage=stage, camera=camera, direction=direction, multiplier=multiplier)
     gui_bool_from_payload(payload, "block", True)
     return _start_stage_movement(facade, target)
+
+
+def gui_stage_zero_coordinates(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Set the current position to XYZ zero without moving the stage."""
+    gui_require_devices_initialised(facade, "stage")
+    facade.gui_stage().zero_coordinates()
+    return facade.gui_stage_coordinates_payload(query_hardware=False)
 
 
 def gui_stage_stop(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1094,6 +1173,7 @@ def gui_acquisition_take_frame(facade: Any, payload: dict[str, Any]) -> dict[str
 
 def gui_acquisition_take_z_stack(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
     gui_require_devices_initialised(facade, "acquisition")
+    gui_require_devices_initialised(facade, "stage")
     acq_mngr = facade.gui_acquisition_manager()
     z_deltas = gui_z_coordinates_from_payload(payload)
     current_coordinate = facade.gui_stage().get_coordinates(query_hardware=True)
@@ -1142,12 +1222,12 @@ def gui_filter_wheel_set(facade: Any, payload: dict[str, Any]) -> dict[str, Any]
 
 
 def gui_led_list(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    gui_require_devices_initialised(facade, "LED")
+    gui_require_devices_initialised(facade, "LED", payload)
     return gui_led_manager_status_payload(facade)
 
 
 def gui_led_set(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    gui_require_devices_initialised(facade, "LED")
+    gui_require_devices_initialised(facade, "LED", payload)
     led_type = gui_led_type_from_payload(payload["led"])
     led_manager = facade.gui_led_manager()
     led_manager.set_led(
@@ -1159,7 +1239,7 @@ def gui_led_set(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def gui_led_disable(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    gui_require_devices_initialised(facade, "LED")
+    gui_require_devices_initialised(facade, "LED", payload)
     led_type = gui_led_type_from_payload(payload["led"])
     led_manager = facade.gui_led_manager()
     led_manager.disable_led(led_type=led_type)
@@ -1173,7 +1253,7 @@ def gui_led_disable_all(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def gui_led_get_state(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
-    gui_require_devices_initialised(facade, "LED")
+    gui_require_devices_initialised(facade, "LED", payload)
     led_type = gui_led_type_from_payload(payload["led"])
     led_manager = facade.gui_led_manager()
     return {"state": gui_led_state_to_payload(led_manager.get_led_state(led_type))}
@@ -1201,6 +1281,7 @@ def gui_dmd_display_pattern(facade: Any, payload: dict[str, Any]) -> dict[str, A
     )
     dmd.display_image(pattern_array, _is_full_display=pattern == "full" and not warp)
     facade._last_dmd_pattern = "full_dmd" if pattern == "full" and not warp else pattern
+    facade._last_dmd_pattern_state = getattr(dmd, "last_display_state", None)
     facade._last_dmd_preview = gui_dmd_preview_payload(dmd=dmd, pattern_array=pattern_array)
     return {"dmd": facade.gui_dmd_status_payload()}
 
@@ -1231,6 +1312,7 @@ def gui_dmd_display_loaded_pattern(facade: Any, payload: dict[str, Any]) -> dict
     dmd = facade.gui_dmd()
     dmd.display_loaded_image()
     facade._last_dmd_pattern = "custom"
+    facade._last_dmd_pattern_state = getattr(dmd, "last_display_state", None)
     return {"dmd": facade.gui_dmd_status_payload()}
 
 
@@ -1402,7 +1484,13 @@ def gui_software_focus_run(facade: Any, payload: dict[str, Any]) -> dict[str, An
         facade.focus_state.prepare_manual_scan()
         focus = facade.gui_software_focus()
         if action == "calibrate":
-            focus.calibrate(stop_event=cancel_event)
+            previous_scan = getattr(focus, "calibration_scan", None)
+            try:
+                focus.calibrate(stop_event=cancel_event)
+            finally:
+                scan = getattr(focus, "calibration_scan", None)
+                if scan is not previous_scan:
+                    facade.focus_state.retain_scan(scan)
             result_payload = None
         else:
             result = focus.run(
@@ -1411,6 +1499,9 @@ def gui_software_focus_run(facade: Any, payload: dict[str, Any]) -> dict[str, An
                 apply=action == "run",
             )
             result_payload = facade.gui_software_focus_result_payload(result)
+            scans = tuple(getattr(result, "scans", ()))
+            if scans:
+                facade.focus_state.retain_scan(scans[-1])
         return {
             "software_focus": {
                 **facade.gui_software_focus_status_payload(),
@@ -1433,6 +1524,24 @@ def gui_software_focus_configure(facade: Any, payload: dict[str, Any]) -> dict[s
 
 def gui_software_focus_operation_status(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
     return {"operation": _require_operation_status(facade, "software_focus")}
+
+
+def gui_software_focus_latest_stack(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """Encode a fresh transport payload on demand for the retained manual scan."""
+    stack = facade.focus_state.stack_snapshot()
+    if stack is None:
+        raise ValueError("No completed software-focus Z stack is available.")
+    return {"frame": {
+        "kind": "software_focus_stack",
+        "stack_shape": list(stack.array.shape),
+        "image_shape": list(stack.array.shape[-2:]),
+        "dtype": str(stack.array.dtype),
+        "planes": len(stack.z_coordinates),
+        "z_positions": stack.z_coordinates.tolist(),
+        "stack_preview": stack_to_preview_payload(
+            stack.array, transport=payload.get("image_transport")
+        ),
+    }}
 
 
 def gui_software_focus_edit(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1639,6 +1748,7 @@ def gui_strategy_set(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def gui_strategy_start(facade: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    gui_require_devices_initialised(facade, "strategy")
     facade.automaton.start_strategy()
     return {
         **facade.gui_status_payload(),
@@ -1749,9 +1859,11 @@ GUI_REQUEST_HANDLERS: dict[GuiCommandType, GuiRequestHandler] = {
     GuiCommandType.PING: gui_ping,
     GuiCommandType.IMAGE_TRANSPORT_PROBE: gui_image_transport_probe,
     GuiCommandType.INITIALISE_DEVICES: gui_initialise_devices,
+    GuiCommandType.INITIALISATION_STATUS: gui_initialisation_status,
     GuiCommandType.STOP: gui_stop,
     GuiCommandType.SHUTDOWN: gui_shutdown,
     GuiCommandType.CONTROLLER_STATUS: gui_controller_status,
+    GuiCommandType.CONTROLLER_CACHED_STATUS: gui_controller_cached_status,
     GuiCommandType.LOGS_RECENT: gui_recent_logs,
     GuiCommandType.FOV_INITIALISE: gui_fov_initialise,
     GuiCommandType.FOV_MOVE: gui_fov_move,
@@ -1764,6 +1876,7 @@ GUI_REQUEST_HANDLERS: dict[GuiCommandType, GuiRequestHandler] = {
     GuiCommandType.STAGE_STOP: gui_stage_stop,
     GuiCommandType.STAGE_MOVEMENT_STATUS: gui_stage_movement_status,
     GuiCommandType.STAGE_RETURN_ORIGIN: gui_stage_return_origin,
+    GuiCommandType.STAGE_ZERO_COORDINATES: gui_stage_zero_coordinates,
     GuiCommandType.CAMERA_STATUS: gui_camera_status,
     GuiCommandType.CAMERA_SET_EXPOSURE: gui_camera_set_exposure,
     GuiCommandType.VIRTUAL_IMAGE_SOURCE_STATUS: gui_virtual_image_source_status,
@@ -1806,6 +1919,7 @@ GUI_REQUEST_HANDLERS: dict[GuiCommandType, GuiRequestHandler] = {
     GuiCommandType.SOFTWARE_FOCUS_EDIT: gui_software_focus_edit,
     GuiCommandType.SOFTWARE_FOCUS_CANCEL: gui_software_focus_cancel,
     GuiCommandType.SOFTWARE_FOCUS_OPERATION_STATUS: gui_software_focus_operation_status,
+    GuiCommandType.SOFTWARE_FOCUS_LATEST_STACK: gui_software_focus_latest_stack,
     GuiCommandType.STRATEGY_STATUS: gui_strategy_status,
     GuiCommandType.STRATEGY_GENERATE: gui_strategy_generate,
     GuiCommandType.STRATEGY_GENERATION_CANCEL: gui_strategy_generation_cancel,

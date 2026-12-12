@@ -514,13 +514,20 @@ def _navigator(
     autofocus = autofocus or FakeAutofocus()
     software_focus = software_focus or FakeSoftwareFocus(stage=stage)
     sleeps: list[float] = []
+    elapsed = [0.0]
+
+    def sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        elapsed[0] += seconds
+
     navigator = FocusNavigator(
         stage=stage,
         autofocus=autofocus,
         software_focus=software_focus,
         config=config or FocusNavigatorConfig(),
-        sleep_func=sleeps.append,
+        sleep_func=sleep,
         time_func=lambda: 123.0,
+        monotonic_func=lambda: elapsed[0],
     )
     return navigator, stage, autofocus, software_focus, sleeps
 
@@ -952,7 +959,7 @@ def test_out_of_focus_status_waits_before_lock_check() -> None:
 
     navigator.manage_focus(0)
 
-    assert sleeps == [2.5]
+    assert sleeps == [2.0, 0.5]
 
 
 def test_lost_lock_raises_when_refocus_disabled() -> None:
@@ -1117,3 +1124,215 @@ def test_failed_software_focus_raises() -> None:
 
     with pytest.raises(RuntimeError, match="software focus failed"):
         navigator.manage_focus(0)
+
+
+@pytest.mark.parametrize("manage_focus", [True, False])
+def test_strategy_first_move_preserves_lock_despite_conflicting_policy(manage_focus, caplog):
+    stage = FakeStage(Coordinate(5, 6, 55))
+    config = FocusNavigatorConfig(use_autofocus=True, initialise_from_first_fov_z=True,
+                                  autofocus_initialise_config="global")
+    navigator, _, autofocus, software_focus, _ = _navigator(config, stage=stage)
+    navigator.initialise_fovs(_fovs(), fov_configs={1: FovConfig(
+        lock_autofocus_during_arrival_move=False, lock_autofocus_on_fov=False,
+        run_software_focus_on_arrival=True, autofocus_initialise_config="local",
+    )})
+    navigator.prepare_run()
+
+    result = navigator.move(1, manage_focus=manage_focus)
+
+    assert not result.skipped
+    assert autofocus.history == []
+    assert software_focus.runs == []
+    assert stage.moves == [Coordinate(100, 0, None, channel_id=0)]
+    assert stage.coordinate.z == 55
+    assert navigator.last_coordinate == Coordinate(100, 0, 55, channel_id=0)
+    assert config.autofocus_initialise_config == "global"
+    assert "preserving the existing CRISP lock" in caplog.text
+
+
+def test_strategy_applies_later_override_then_global_settings():
+    navigator, _, autofocus, _, _ = _navigator(FocusNavigatorConfig(
+        use_autofocus=True, autofocus_initialise_config="global",
+        toggle_autofocus_on_channel_change=False,
+    ))
+    navigator.initialise_fovs(_fovs(), fov_configs={2: FovConfig(autofocus_initialise_config="local")})
+    navigator.prepare_run()
+    navigator.move(0)
+    navigator.move(1)
+    assert autofocus.configs == []
+    navigator.move(2)
+    navigator.move(0)
+    assert autofocus.configs == ["local", "global"]
+
+
+@pytest.mark.parametrize("software_recovery", [False, True])
+def test_strategy_lock_loss_recovers_with_global_settings(software_recovery):
+    navigator, _, autofocus, _, _ = _navigator(FocusNavigatorConfig(
+        use_autofocus=True, autofocus_initialise_config="global",
+        refocus_using_software_focus=software_recovery,
+        toggle_autofocus_on_channel_change=False,
+    ))
+    navigator.initialise_fovs(_fovs(), fov_configs={
+        fov_id: FovConfig(autofocus_initialise_config="local") for fov_id in _fovs()
+    })
+    navigator.prepare_run()
+    navigator.move(0)
+    navigator.move(1)
+    assert autofocus.configs == ["local"]
+    autofocus.locked = False
+    autofocus.status = AutoFocusStatusType.READY
+
+    result = navigator.manage_focus(1)
+
+    assert result.refocusing and result.is_locked
+    assert autofocus.configs == ["local", "global"]
+    navigator.move(1)
+    assert autofocus.configs == ["local", "global", "local"]
+
+
+def test_intentional_software_focus_after_startup_reinitialises_global_settings():
+    navigator, _, autofocus, software_focus, _ = _navigator(FocusNavigatorConfig(
+        use_autofocus=True, autofocus_initialise_config="global",
+    ))
+    navigator.initialise_fovs(_fovs(), fov_configs={1: FovConfig(run_software_focus_on_arrival=True)})
+    navigator.prepare_run()
+    navigator.move(0)
+    navigator.move(1)
+    assert software_focus.runs == [1]
+    assert autofocus.configs == ["global"]
+
+
+def test_strategy_history_records_measured_xyz_only_during_run(caplog, tmp_path):
+    import json
+    import logging
+    from evomachine.navigation import logger
+
+    navigator, stage, _, _, _ = _navigator(FocusNavigatorConfig(use_autofocus=True))
+    navigator.initialise_fovs(_fovs())
+    navigator.move(0)
+    assert navigator.get_fov_state(0).position_history == []
+    handler = logging.FileHandler(tmp_path / "navigation.log")
+    logger.addHandler(handler)
+    try:
+        navigator.prepare_run()
+        navigator.move(1)
+        stage.coordinate = Coordinate(100.2, 0.3, 12.4)
+        navigator.manage_focus(1)
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+    state = navigator.get_fov_state(1)
+    snapshot = state.position_history[-1]
+    assert snapshot.coordinate == Coordinate(100.2, 0.3, 12.4)
+    assert snapshot.fov_id == 1
+    assert snapshot.autofocus_status == AutoFocusStatusType.IN_FOCUS
+    assert state.coordinate == Coordinate(100, 0, 12.4, channel_id=0)
+    assert state.z_time_series[-1] == (12.4, 123.0, True)
+    assert navigator.last_coordinate == snapshot.coordinate
+    entries = [json.loads(line.split("Navigator position: ", 1)[1])
+               for line in (tmp_path / "navigation.log").read_text().splitlines()
+               if "Navigator position: " in line]
+    assert entries[-1]["coordinate"] == {"X": 100.2, "Y": 0.3, "Z": 12.4}
+    assert entries[-1]["fov_id"] == 1
+    navigator.finish_run()
+    count = len(state.position_history)
+    stage.coordinate.z = 99
+    navigator.manage_focus(1)
+    assert len(state.position_history) == count
+    assert snapshot.coordinate.z == 12.4
+    navigator.prepare_run()
+    assert state.position_history == []
+    assert navigator.last_coordinate is None
+
+
+@pytest.mark.parametrize("settles", [False, True])
+def test_crisp_polls_with_repeated_xyz_warnings_and_bounded_timeout(settles, caplog):
+    autofocus = FakeAutofocus(locked=True, status=AutoFocusStatusType.OUT_OF_FOCUS)
+    navigator, stage, _, _, sleeps = _navigator(FocusNavigatorConfig(
+        use_autofocus=True, out_of_focus_wait_s=5,
+    ), autofocus=autofocus)
+    navigator.initialise_fovs(_fovs())
+    navigator.prepare_run()
+    original_sleep = navigator._sleep_func
+
+    def sleep(seconds):
+        original_sleep(seconds)
+        stage.coordinate.z += 1
+        if settles and len(sleeps) == 2:
+            autofocus.status = AutoFocusStatusType.IN_FOCUS
+
+    navigator._sleep_func = sleep
+    result = navigator.move(0)
+
+    assert result.is_locked and not result.skipped and not result.refocusing
+    assert sleeps == ([2, 2] if settles else [2, 2, 1])
+    warnings = [record.message for record in caplog.records if record.message.startswith("CRISP K:")]
+    assert len(warnings) == (2 if settles else 4)
+    assert all("FoV 0" in message and "z=" in message for message in warnings)
+    assert ("continuing acquisition without confirmed focus" in caplog.text) == (not settles)
+    history = navigator.get_fov_state(0).position_history
+    assert history[-1].reason == "focus_outcome"
+    assert history[-1].coordinate.z == (2 if settles else 3)
+    assert navigator.last_coordinate == history[-1].coordinate
+
+
+def test_crisp_poll_wait_can_be_cancelled():
+    class CancellingEvent(threading.Event):
+        def wait(self, timeout=None):
+            self.set()
+            return True
+
+    navigator, _, autofocus, software_focus, _ = _navigator(FocusNavigatorConfig(use_autofocus=True),
+        autofocus=FakeAutofocus(locked=True, status=AutoFocusStatusType.OUT_OF_FOCUS))
+    navigator.initialise_fovs(_fovs())
+    navigator.prepare_run()
+    result = navigator.move(0, stop_event=CancellingEvent())
+    assert result.skipped
+    assert result.skip_reason == "Focus navigation cancelled."
+    assert autofocus.history == [] and software_focus.runs == []
+
+
+@pytest.mark.parametrize("field,value", [
+    ("out_of_focus_wait_s", float("inf")), ("out_of_focus_wait_s", -1),
+    ("out_of_focus_poll_interval_s", 0), ("out_of_focus_poll_interval_s", float("nan")),
+])
+def test_focus_poll_timing_must_be_finite_and_interval_positive(field, value):
+    with pytest.raises(ValueError):
+        FocusNavigatorConfig(**{field: value})
+
+
+@pytest.mark.parametrize("software_recovery", [False, True])
+def test_strategy_polls_crisp_again_after_recovery(software_recovery, monkeypatch):
+    navigator, _, autofocus, _, sleeps = _navigator(FocusNavigatorConfig(
+        use_autofocus=True, out_of_focus_wait_s=4,
+        refocus_using_software_focus=software_recovery, autofocus_initialise_config="global",
+        post_autofocus_wait_s=0,
+    ))
+    navigator.initialise_fovs(_fovs())
+    navigator.prepare_run()
+    navigator.move(0)
+    autofocus.locked = False
+    autofocus.status = AutoFocusStatusType.READY
+    original_lock = autofocus._lock
+
+    def correcting_lock():
+        original_lock()
+        autofocus.status = AutoFocusStatusType.OUT_OF_FOCUS
+
+    monkeypatch.setattr(autofocus, "_lock", correcting_lock)
+    result = navigator.move(0)
+    assert result.refocusing and result.is_locked and not result.skipped
+    assert [seconds for seconds in sleeps if seconds] == [2, 2]
+    assert navigator.get_fov_state(0).position_history[-2].reason == "focus_wait_timeout"
+
+
+def test_strategy_start_without_lock_keeps_first_saved_z_initialisation():
+    navigator, stage, autofocus, _, _ = _navigator(FocusNavigatorConfig(
+        use_autofocus=True, initialise_from_first_fov_z=True, autofocus_initialise_config="global",
+    ), autofocus=FakeAutofocus(locked=False, status=AutoFocusStatusType.READY))
+    navigator.initialise_fovs(_fovs())
+    navigator.prepare_run()
+    result = navigator.move(1)
+    assert result.is_locked
+    assert stage.moves[0] == Coordinate(100, 0, 20, channel_id=0)
+    assert autofocus.configs == ["global"]

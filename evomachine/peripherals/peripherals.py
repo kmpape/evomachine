@@ -53,6 +53,11 @@ class PeripheralConfig(EvoConfig):
 class Peripheral(ABC):
     """Base interface shared by all high-level peripheral devices."""
 
+    def invalidate(self) -> None:
+        """Clear lifecycle readiness without accessing the underlying hardware."""
+        from evomachine.initialisation import invalidate_device
+        invalidate_device(self)
+
     @abstractmethod
     def is_alive(self) -> bool:
         """

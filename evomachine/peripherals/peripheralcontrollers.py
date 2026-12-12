@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from evomachine.bindings.binding_types import BindingType
+from evomachine.config import get_logger
+
+
+logger = get_logger(name=__name__)
 
 
 @dataclass
@@ -144,6 +148,16 @@ class SocketPeripheralControllerConfig(PeripheralControllerConfig):
             )
 
 
+@dataclass(frozen=True)
+class PeripheralControllerState:
+    """Last known controller state, readable without contacting hardware."""
+
+    is_initialised: bool
+    is_alive: bool
+    error: str | None
+    cleanup_error: str | None
+
+
 class PeripheralController(ABC):
     """Base class for objects that own peripheral connection lifecycle."""
 
@@ -164,6 +178,27 @@ class PeripheralController(ABC):
         self._is_initialised: bool = False
         self._is_alive: bool = False
         self.config: PeripheralControllerConfig | None = None
+        self.initialisation_attempted = False
+        self.last_error: str | None = None
+        self.cleanup_error: str | None = None
+        self._last_timeout_error: str | None = None
+        self._last_health_error: str | None = None
+
+    def _record_timeout(self, error: TimeoutError, operation: str) -> None:
+        """Retain a timeout and warn only when the failure reason changes."""
+        detail = f"{type(error).__name__}: {error}"
+        self.last_error = self._last_health_error = detail
+        if detail != self._last_timeout_error:
+            logger.warning("%s %s timed out: %s", self.name, operation, error)
+        self._last_timeout_error = detail
+
+    def _record_responsive(self) -> None:
+        """Clear stale health errors without initializing dependent devices."""
+        if self._last_timeout_error is not None:
+            logger.info("%s is responding again.", self.name)
+        if self.last_error == self._last_health_error:
+            self.last_error = None
+        self._last_timeout_error = self._last_health_error = None
 
     def initialise(self, force: bool = False) -> None:
         """
@@ -179,14 +214,29 @@ class PeripheralController(ABC):
         -------
         None
         """
-        if self._is_initialised and not force:
-            return
-        self._is_initialised = self._initialise(force=force)
-        self._is_alive = self._check_is_alive()
-        if not self._is_initialised:
-            raise RuntimeError(f"PeripheralController.initialise: {self.name} failed to initialise.")
-        if not self._is_alive:
-            raise RuntimeError(f"PeripheralController.initialise: {self.name} is not alive after initialisation.")
+        self.initialisation_attempted = True
+        try:
+            if self._is_initialised and not force and self.is_alive():
+                return
+            self._is_initialised = False
+            self._is_alive = False
+            self._is_initialised = bool(self._initialise(force=force))
+            if not self._is_initialised:
+                raise RuntimeError(f"{self.name} failed to initialise.")
+            if not self._check_is_alive():
+                raise RuntimeError(f"{self.name} is not alive after initialisation.")
+            self._is_initialised = self._is_alive = True
+            self._record_responsive()
+            self.last_error = None
+        except TimeoutError as error:
+            self._is_initialised = self._is_alive = False
+            self._record_timeout(error, "initialization")
+            raise
+        except Exception as error:
+            self._is_initialised = self._is_alive = False
+            self._last_timeout_error = None
+            self.last_error = f"{type(error).__name__}: {error}"
+            raise
 
     def reinitialise(self, force: bool = False) -> None:
         """
@@ -201,7 +251,15 @@ class PeripheralController(ABC):
         -------
         None
         """
-        self.shutdown(force=force)
+        self.cleanup_error = None
+        try:
+            self.shutdown(force=force)
+        except Exception as error:
+            self.cleanup_error = f"{type(error).__name__}: {error}"
+            if isinstance(error, TimeoutError):
+                logger.warning("%s cleanup timed out; retrying connection: %s", self.name, error)
+            else:
+                logger.exception("Cleanup failed for %s; retrying connection", self.name)
         self.initialise(force=True)
 
     def is_alive(self) -> bool:
@@ -210,6 +268,9 @@ class PeripheralController(ABC):
 
         Binding implementations that perform I/O must enforce a transport-level
         timeout so a missing device cannot block application status reporting.
+        TimeoutError is an expected communication failure: retain its message,
+        warn on changes, and return False. Other exceptions retain their error
+        details and propagate to the caller.
 
         Parameters
         ----------
@@ -220,8 +281,25 @@ class PeripheralController(ABC):
         bool
             True when the binding-specific health check succeeds.
         """
-        self._is_alive = self._check_is_alive()
-        return self._is_alive
+        try:
+            self._is_alive = self._check_is_alive()
+            if self._is_alive:
+                self._record_responsive()
+            else:
+                if self.last_error is None:
+                    self.last_error = f"{self.name} is not alive"
+                self._last_health_error = self.last_error
+            return self._is_alive
+        except TimeoutError as error:
+            self._is_alive = False
+            self._record_timeout(error, "health check")
+            return False
+        except Exception as error:
+            self._is_alive = False
+            self._last_timeout_error = None
+            self.last_error = self._last_health_error = f"{type(error).__name__}: {error}"
+            logger.exception("%s health check failed.", self.name)
+            raise
 
     def is_initialised(self) -> bool:
         """
@@ -237,6 +315,15 @@ class PeripheralController(ABC):
             True when initialise() has succeeded.
         """
         return self._is_initialised
+
+    def get_cached_state(self) -> PeripheralControllerState:
+        """Return the state recorded by lifecycle operations and health checks."""
+        return PeripheralControllerState(
+            is_initialised=self._is_initialised,
+            is_alive=self._is_alive,
+            error=self.last_error,
+            cleanup_error=self.cleanup_error,
+        )
 
     def stop(self) -> None:
         """
@@ -372,6 +459,29 @@ class SerialPeripheralController(PeripheralController):
         self.close_on_shutdown: bool = close_on_shutdown
         super().__init__(name=name)
 
+    def _ensure_connection(self) -> None:
+        factory = getattr(self, "_connection_factory", None)
+        if factory is not None and getattr(self, self._backend_attribute) is None:
+            setattr(self, self._backend_attribute, factory())
+            backend = getattr(self, self._backend_attribute)
+            serial = getattr(getattr(backend, "connection", None), "connection", None)
+            if serial is not None and hasattr(serial, "write_timeout"):
+                serial.write_timeout = 1.0
+
+    def _disconnect(self) -> None:
+        backend = getattr(self, getattr(self, "_backend_attribute", ""), None)
+        if getattr(self, "_backend_attribute", None) is not None and backend is None:
+            return
+        try:
+            try:
+                disconnect = self._get_connection().disconnect
+            except AttributeError as error:
+                raise TypeError(f"{type(self).__name__}._disconnect: connection must expose disconnect().") from error
+            disconnect()
+        finally:
+            if getattr(self, "_connection_factory", None) is not None:
+                setattr(self, self._backend_attribute, None)
+
     @abstractmethod
     def _get_serial_controller(self) -> Any:
         """
@@ -419,27 +529,6 @@ class SerialPeripheralController(PeripheralController):
         """
         return
 
-    def _disconnect(self) -> None:
-        """
-        Close the wrapped serial connection.
-
-        Parameters
-        ----------
-        None
-
-        Returns
-        -------
-        None
-        """
-        try:
-            connection = self._get_connection()
-            disconnect = connection.disconnect
-        except AttributeError as error:
-            raise TypeError(
-                f"{type(self).__name__}._disconnect: serial connection must expose disconnect()."
-            ) from error
-        disconnect()
-
     def _shutdown(self, force: bool = False) -> None:
         """
         Run serial shutdown hooks and optionally close the connection.
@@ -454,10 +543,11 @@ class SerialPeripheralController(PeripheralController):
         -------
         None
         """
-        self._before_disconnect(force=force)
-        if not (force or self.close_on_shutdown):
-            return
-        self._disconnect()
+        try:
+            self._before_disconnect(force=force)
+        finally:
+            if force or self.close_on_shutdown:
+                self._disconnect()
 
 
 class SocketPeripheralController(PeripheralController):
@@ -569,10 +659,11 @@ class SocketPeripheralController(PeripheralController):
         -------
         None
         """
-        self._before_disconnect(force=force)
-        if not (force or self.close_on_shutdown):
-            return
-        self._disconnect()
+        try:
+            self._before_disconnect(force=force)
+        finally:
+            if force or self.close_on_shutdown:
+                self._disconnect()
 
 
 class PeripheralControllerFactory:
@@ -609,6 +700,14 @@ class PeripheralControllerFactory:
                 name=config.name or VirtualPeripheralController.DEFAULT_NAME,
                 **binding_options,
             )
+        elif config.binding == BindingType.MMC:
+            from evomachine.bindings.mmc.peripheralcontroller import MMCPeripheralController
+            controller = MMCPeripheralController(name=config.name or MMCPeripheralController.DEFAULT_NAME,
+                                                 **binding_options)
+        elif config.binding == BindingType.PVCAM:
+            from evomachine.bindings.pvcam.peripheralcontroller import PVCAMPeripheralController
+            controller = PVCAMPeripheralController(name=config.name or PVCAMPeripheralController.DEFAULT_NAME,
+                                                   **binding_options)
         elif config.binding == BindingType.ASI_TIGER:
             if not isinstance(config, SerialPeripheralControllerConfig):
                 raise TypeError(
@@ -618,12 +717,18 @@ class PeripheralControllerFactory:
                 raise TypeError("PeripheralControllerFactory.create: use_thread is not supported.")
             from evomachine.bindings.asitiger.peripheralcontroller import TigerPeripheralController
 
-            controller = TigerPeripheralController.from_serial_port(
-                port=config.resolve_port(display_name="ASI Tiger"),
-                name=config.name or TigerPeripheralController.DEFAULT_NAME,
+            controller = TigerPeripheralController(
+                tiger=None, name=config.name or TigerPeripheralController.DEFAULT_NAME,
                 close_on_shutdown=config.close_on_shutdown,
-                **binding_options,
+                **{key: value for key, value in binding_options.items()
+                   if key in {"card_address_crisp", "card_address_led", "card_address_filter_wheel", "health_check_timeout_s"}},
             )
+            options = dict(binding_options)
+            controller._connection_factory = lambda config=config.copy(), options=options: TigerPeripheralController.from_serial_port(
+                port=config.resolve_port(display_name="ASI Tiger"), name=config.name,
+                close_on_shutdown=config.close_on_shutdown, **options,
+            ).tiger
+
         elif config.binding == BindingType.SYNCBOARD:
             if not isinstance(config, SerialPeripheralControllerConfig):
                 raise TypeError(
@@ -631,12 +736,16 @@ class PeripheralControllerFactory:
                 )
             from evomachine.bindings.syncboard.peripheralcontroller import SyncBoardPeripheralController
 
-            controller = SyncBoardPeripheralController.from_serial_port(
-                port=config.resolve_port(display_name="SyncBoard"),
-                name=config.name or SyncBoardPeripheralController.DEFAULT_NAME,
+            controller = SyncBoardPeripheralController(
+                syncboard=None, name=config.name or SyncBoardPeripheralController.DEFAULT_NAME,
                 close_on_shutdown=config.close_on_shutdown,
-                **binding_options,
             )
+            options = dict(binding_options)
+            controller._connection_factory = lambda config=config.copy(), options=options: SyncBoardPeripheralController.from_serial_port(
+                port=config.resolve_port(display_name="SyncBoard"), name=config.name,
+                close_on_shutdown=config.close_on_shutdown, **options,
+            ).syncboard
+
         elif config.binding == BindingType.KWR103:
             if not isinstance(config, SerialPeripheralControllerConfig):
                 raise TypeError(
@@ -644,12 +753,16 @@ class PeripheralControllerFactory:
                 )
             from evomachine.bindings.kwr103.peripheralcontroller import KWR103PeripheralController
 
-            controller = KWR103PeripheralController.from_serial_port(
-                port=config.resolve_port(display_name="KWR103"),
-                name=config.name or KWR103PeripheralController.DEFAULT_NAME,
+            controller = KWR103PeripheralController(
+                kwr103=None, name=config.name or KWR103PeripheralController.DEFAULT_NAME,
                 close_on_shutdown=config.close_on_shutdown,
-                **binding_options,
             )
+            options = dict(binding_options)
+            controller._connection_factory = lambda config=config.copy(), options=options: KWR103PeripheralController.from_serial_port(
+                port=config.resolve_port(display_name="KWR103"), name=config.name,
+                close_on_shutdown=config.close_on_shutdown, **options,
+            ).kwr103
+
         else:
             raise ValueError(f"PeripheralControllerFactory.create: unsupported binding {config.binding}.")
 

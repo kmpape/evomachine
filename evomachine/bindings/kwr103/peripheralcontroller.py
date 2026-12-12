@@ -12,6 +12,8 @@ class KWR103PeripheralController(SerialPeripheralController):
     Peripheral controller for a KWR103 serial power supply.
     """
 
+    _backend_attribute = "kwr103"
+
     DEFAULT_NAME = "KWR103 Peripheral Controller"
     DEFAULT_HWID = "0416:5011"
 
@@ -50,16 +52,25 @@ class KWR103PeripheralController(SerialPeripheralController):
         return self.kwr103
 
     def _initialise(self, force: bool = False) -> bool:
+        self._ensure_connection()
         if not self.kwr103.is_connected():
             self.kwr103.connect()
         return self.kwr103.is_connected()
 
     def _check_is_alive(self) -> bool:
-        return self.kwr103.is_connected()
+        if self.kwr103 is None:
+            return False
+        if not self.kwr103.is_connected():
+            return False
+        return bool(self.kwr103.query_serial_no())
 
     def _stop(self) -> None:
+        if self.kwr103 is None:
+            return
         self.kwr103.set_output(False)
 
     def _before_disconnect(self, force: bool = False) -> None:
+        if self.kwr103 is None:
+            return
         if self.kwr103.is_connected():
             self.kwr103.set_output(False)

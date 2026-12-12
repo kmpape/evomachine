@@ -14,6 +14,7 @@ from scipy.interpolate import BSpline, make_smoothing_spline
 from scipy.signal import find_peaks
 from delta.utils import CroppingBox
 
+from evomachine.config import get_logger
 from evomachine.acquisition import FrameAcquisitionManager, FrameAcquisitionSettings
 from evomachine.coordinates import Coordinate
 from evomachine.frame import Frame, FrameMetaData
@@ -21,6 +22,9 @@ from evomachine.types import FocusCurveType, FocusScoringType, FocusSelectionTyp
 from evomachine.bindings.software_focus.software_focus_algorithms import (
     create_focus_scorer,
 )
+
+
+logger = get_logger(name=__name__)
 
 
 @dataclass(frozen=True)
@@ -1354,6 +1358,7 @@ class SoftwareFocus:
                 smoothing=config.smoothing,
             )
         except (FocusOutOfRange, ValueError):
+            logger.exception("SoftwareFocus peak reset failed for FoV %s.", fov_id)
             return None
         self._check_cancelled()
         self.acquisition_manager.stage.move(target=Coordinate(None, None, peak_z), block=True)
