@@ -1,0 +1,67 @@
+[
+  {
+    "path": "logs/evom_2026-12-14_15-04-06-078775+0000.log.2",
+    "bytes": 999953,
+    "sha256": "d3e58062a5a5eff0bb4a872dc5a7b8909cfa63d2ebfd187cdf46f632234640aa"
+  },
+  {
+    "path": "logs/evom_2026-12-14_15-04-06-078775+0000.log.1",
+    "bytes": 112370,
+    "sha256": "387845e9f438155a45858d2da72cf175e09cd6bd089c942a5aae40ba89b32501"
+  },
+  {
+    "path": "logs/evom_2026-12-14_15-04-06-078775+0000.log",
+    "bytes": 119,
+    "sha256": "d2d411f9508b0ae04f925b2a35727191459ffed6903f1cc647492b68e688884b"
+  },
+  {
+    "path": "logs/evom_2026-12-14_15-27-32-404085+0000.log.2",
+    "bytes": 999910,
+    "sha256": "e1b994146d0e68005ba853c682943b350aead893e974f15770f40e0a0f18e7a1"
+  },
+  {
+    "path": "logs/evom_2026-12-14_15-27-32-404085+0000.log.1",
+    "bytes": 945483,
+    "sha256": "9f6cf8611e861ea31ad4b57fdc4261e3d1af51afedbee7d3a72df0d7299b8172"
+  },
+  {
+    "path": "logs/evom_2026-12-14_15-27-32-404085+0000.log",
+    "bytes": 119,
+    "sha256": "10d31c382ed2d61e16432d11f749f932d57220cc7b9c507e75ebf3c06280559d"
+  },
+  {
+    "path": "logs/evom_2026-12-14_15-52-04-296710+0000.log",
+    "bytes": 137315,
+    "sha256": "638c4c3bc3c78fe4b5342d32ea7e6f1bba1710735e5263ac62d7b670cf031935"
+  },
+  {
+    "path": "logs/evom_2026-12-14_17-03-12-185416+0000.log",
+    "bytes": 204192,
+    "sha256": "1d022d22d5844212e7442d539d7f4f7accd193b740dd275cfa8bd5018c9f942f"
+  },
+  {
+    "path": "logs/evom_2026-12-14_17-11-03-362301+0000.log.4",
+    "bytes": 999982,
+    "sha256": "d9164060203f217b6e25348be1cbc22da052cc2baac0e9699c06e1d56c988092"
+  },
+  {
+    "path": "logs/evom_2026-12-14_17-11-03-362301+0000.log.3",
+    "bytes": 999917,
+    "sha256": "1842655a7f5c8e4561799ad40cc9ba18723a897b0b4e5aed900858b0c8b32a11"
+  },
+  {
+    "path": "logs/evom_2026-12-14_17-11-03-362301+0000.log.2",
+    "bytes": 999949,
+    "sha256": "d25f48e05d789f688b1d4f1a1b7fdddc9554d445aebca45a8390b5e7f7ffd18e"
+  },
+  {
+    "path": "logs/evom_2026-12-14_17-11-03-362301+0000.log.1",
+    "bytes": 549349,
+    "sha256": "50b6b763a67eaba179bfe1ac65a613faa71ad36cf49abc91835acb9ddba6fe3f"
+  },
+  {
+    "path": "logs/evom_2026-12-14_17-11-03-362301+0000.log",
+    "bytes": 119,
+    "sha256": "1900ca6bc3014bf7846f5f77be58950456e979993f05524aa389e8e5f6fc3fe2"
+  }
+]
