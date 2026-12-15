@@ -332,7 +332,7 @@ class TigerAutofocus(Autofocus):
             peripheral_ctrl: TigerPeripheralController,
             name: str = DEFAULT_NAME,
             tiger_config: TigerAutofocusConfig | None = None,
-            pause_test: float = 10,
+            pause_extralong: float = 10,
             pause_long: float = 5,
             pause_short: float = 1,
             sleep: Callable[[float], None] = time.sleep,
@@ -376,7 +376,7 @@ class TigerAutofocus(Autofocus):
         self.tiger_config: TigerAutofocusConfig = (
             tiger_config.copy() if tiger_config else TigerAutofocusConfigFactory.default_config()
         )
-        self.pause_test: float = self._validate_pause(pause=pause_test, name="pause_test")
+        self.pause_extralong: float = self._validate_pause(pause=pause_extralong, name="pause_extralong")
         self.pause_long: float = self._validate_pause(pause=pause_long, name="pause_long")
         self.pause_short: float = self._validate_pause(pause=pause_short, name="pause_short")
         self.sleep: Callable[[float], None] = sleep
@@ -667,7 +667,7 @@ class TigerAutofocus(Autofocus):
         self._report_calibration_progress(progress_callback, 0.90, "Applying CRISP gain.")
         self.tiger.crisp_get_set_state(card_address=self.card_address, value=CRISPSetState.SET_GAIN)
         # Allow gain calibration to settle before sending Unlock (hardware timing trial).
-        if self._wait_for_calibration_pause(self.pause_test, stop_event):
+        if self._wait_for_calibration_pause(self.pause_extralong, stop_event):
             self._calibration_cancelled(stop_event)
             return self._cancelled_result(measurements)
         if self._calibration_cancelled(stop_event):
