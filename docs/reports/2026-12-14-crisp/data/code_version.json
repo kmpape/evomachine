@@ -1,0 +1,9 @@
+{
+  "git_head": "4814a5f82e5a179c1cbaffab01ff3bb452e7a726",
+  "source_sha256": {
+    "evomachine/navigation.py": "6e75e786f2b18fe302640ddf035b1c392d023520b1fe0b49456f3d79a757f3d3",
+    "evomachine/bindings/asitiger/autofocus.py": "f53bf3bc39a7f0040c763b36009371fab9dbda25d6c134ed60d6393c20143722",
+    "evomachine/gui/request_map.py": "27a9c7e1402a3cb8f011c15d7b77e11e7508e7775f9e1e661d87696ff387c949",
+    "evomachine/automaton.py": "aabbccbff7e44ffd9d3694f9e4e473a68f7e8e61f11ee8a183b4c115b7fe06e6"
+  }
+}

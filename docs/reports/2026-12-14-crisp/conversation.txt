@@ -1,0 +1,667 @@
+CRISP INVESTIGATION — CONVERSATION AND NEW-CHAT HANDOFF
+Prepared: 15 December 2026, Europe/London
+Investigation date: 14 December 2026
+
+ABOUT THIS FILE
+This is a reconstructed, readable transcript of the substantive user messages
+and assistant replies visible in this conversation. Formatting is simplified;
+the user's pasted terminal error is decoded for readability. Tool calls, tool
+outputs, progress updates, IDE metadata, and inline image previews are omitted.
+This is not a platform-generated, byte-for-byte export. The investigation
+report and its data/figures are the more detailed technical record.
+
+IMPORTANT HANDOFF FOR THE NEXT CHAT
+
+Workspace: /home/hslab/workspace_python/evomachine_refactor
+Project: /home/hslab/workspace_python/evomachine_refactor/evomachine
+Hardware: ASI Tiger CRISP autofocus, camera via Micro-Manager.
+Use the project's evomachine/.venv, not the parent venv.
+
+Only runtime change made in this conversation:
+  evomachine/bindings/asitiger/autofocus.py
+  - TigerAutofocus.__init__ parameter: pause_test: float = 10
+  - Store self.pause_test using _validate_pause(pause=pause_test, name="pause_test")
+  - Immediately after CRISPSetState.SET_GAIN, wait self.pause_test instead of
+    self.pause_short, before sending Unlock. Other pauses remain unchanged.
+  - Initial assistant edit used literal 10.0; user parameterized it, then
+    assistant added the missing instance assignment at the user's request.
+  - Existing autofocus tests passed 15/15. No navigation fix was implemented.
+
+Established findings:
+  - Try1: 24 images, 12 of 22 registered FoVs. Startup read Idle. Z was already
+    -100.52 um after an XY-only move, BEFORE the second calibration. Origin of
+    Idle/displacement remains unknown. First saved images severely blurred.
+  - Try2: 88 images, 22 FoVs, 2 passes. Managed Go to FoV (fov.move) arrived with
+    F, explicitly unlocked and recalibrated. First saved images show traps;
+    it is not justified to call the entire saved run a focus failure.
+  - Try3: 4 images, 1 FoV, original 1-second Set Gain pause; startup preserved
+    manual lock. Clear images. Does not rule out intermittent timing problems.
+  - Try4: 8 images, 2 FoVs, new 10-second pause; startup/manual lock preserved;
+    clear images on return visits.
+  - Try5 FINAL: 220 images, 22 FoVs, 5 complete passes, 17:16:21–17:37:29.
+    110/110 navigation focus outcomes F. One initial calibration only, 10-second
+    Set Gain pause. 73 arrivals needed K polling: 67 resolved at next poll
+    (~2 s), 6 at following poll (~4.1 s); 37 needed no K wait. No focus timeout.
+    User Stop at 17:38:35; camera cleanup/health errors follow, and cleanup
+    unlocks CRISP at 17:38:38. Do not mistake those for mid-run lock failures.
+
+Code explanation:
+  - navigation._ensure_autofocus_config compares requested configuration with
+    its software cache, not actual hardware calibration. Initialise FoVs clears
+    that cache. GUI manual calibration/Lock do not register the completed
+    calibration as adopted by the navigator. Managed Go to FoV outside a strategy
+    can therefore replace an already active F lock.
+  - Strategy prepare_run() separately adopts an existing hardware lock, setting
+    reuse_startup_lock and retain_startup_settings. This pre-existing path
+    explains startup preservation in tries 3–5 (and try2 after its managed move).
+  - stage.move_fov is a direct relative stage move; fov.move is managed
+    navigation with focus policies. They are distinct operations.
+  - K means feedback active but outside tolerance; is_locked() counts K and F.
+    K is not itself loss of lock. F is a sensor condition, not proof of a sharp
+    camera plane. Try1 demonstrates that distinction.
+  - Calibration waits and post-Lock convergence waits are different. The
+    changed pause is after Set Gain, BEFORE Unlock. Post-move K polling already
+    allows up to 60 s. On persistent K timeout the code can still acquire; this
+    weakness was found but NOT changed, and did not occur in these trials.
+  - Whether 10 s independently improves reliability remains unproven; the
+    trial changes also involve different workflow paths and starting conditions.
+
+Do not edit or operate hardware without a new user request. When the user asks
+for observation of a running experiment, read completed files/logs only.
+
+Other workspace changes were present and should not be overwritten. uv.lock
+changed to local editable sources during the wider session, but no assistant
+edit/sync in this investigation caused that change; origin is not established.
+Pre-existing strategy_YX.py, notebooks and test backups are unrelated work.
+
+REPORT ARTIFACTS (project-relative):
+  docs/reports/2026-12-14-crisp/report.md
+  docs/reports/2026-12-14-crisp/report.html  (figures embedded)
+  docs/reports/2026-12-14-crisp/report.pdf   (18 pages)
+  docs/reports/crisp-investigation-2026-12-14.zip
+  docs/reports/2026-12-14-crisp/build_report.py
+  docs/reports/2026-12-14-crisp/data/ (CSV evidence, summary, patch, manifests)
+  docs/reports/2026-12-14-crisp/figures/ (six PNG/SVG figures)
+  scratch/crisp_yx_2026-12-14.md (evolving notes; final report supersedes them)
+
+Normal log sessions (under logs/, include all rotations):
+  Try1: evom_2026-12-14_15-04-06-078775+0000.log*
+  Try2: evom_2026-12-14_15-27-32-404085+0000.log*
+  Try3: evom_2026-12-14_15-52-04-296710+0000.log*
+  Try4: evom_2026-12-14_17-03-12-185416+0000.log*
+  Try5: evom_2026-12-14_17-11-03-362301+0000.log*
+Images: images/YX/2026-12-14_Scott_spongeRNA_exp1 (Try1), try2, try3, try4, try5.
+
+==========================================================================
+CONVERSATION — SUBSTANTIVE MESSAGES
+==========================================================================
+
+USER:
+In the most recent experiment ins evomachine/images/YX I have 2 experiments
+which tried to use CRISP on the refactor branch of the evomachine code. Each
+time the CRISP looks great in the live view and looks good manually but when
+it is initialised, it goes out of focus for some reason. Determine why this is
+and what we can try to fix it. Letme know if you need information from the
+previous CRISP investigations
+
+ASSISTANT QUESTION DURING INVESTIGATION:
+From the earlier CRISP investigations, was there a working calibration sequence
+or finding about Reset Offset / Set Gain timing? Also, when you say
+“initialised”, do you mean Calibrate in Hardware Autofocus, Initialise FoVs,
+Go to FoV, or Start Strategy?
+
+USER:
+calibrate in the autocofux, then initialised FoV, then start strategy
+
+ASSISTANT:
+The strongest suspect is calibration/reference handling, with an additional
+unexplained Z change in the first run. The logs identify several problems, but
+don’t prove one cause for both experiments.
+
+I inspected both runs’ images, TIFF metadata, serial logs and autofocus code.
+
+- Try1: CRISP tracks plausibly during the manual FoV scan. At strategy startup
+  it reports Idle, and Z is already −100.52 µm after an XY-only move. Navigation
+  then recalibrates at that position; the first image is captured at −95.13 µm
+  and is severely blurred. The logs don’t explain the intervening loss of lock
+  and large Z change.
+- Try2: Calibration reports success, but its final unlocked error is 2253. Go
+  to FoV subsequently triggers another full calibration, replacing the manual
+  calibration. Strategy startup then preserves that lock. The first saved
+  images show clear traps, although they may still differ from your best
+  manual focus.
+- Initialise FoVs itself sends no CRISP calibration commands in either run.
+
+The calibration code has a significant weakness: it sends Set Gain, waits only
+one second, then forces Unlock. Success depends only on SNR and the earlier
+dither measurement; it never checks that calibration finished, Z returned, or
+the final error is near zero. ASI says error should be near zero after Set Gain
+and warns that locking with a large Ready-state error can cause runaway.
+Sources: https://docs.asiimaging.com/crisp_mm_plugin and
+https://www.asiimaging.com/downloads/manuals/CRISP%20Autofocus%20Manual.pdf
+
+What I would try first:
+
+1. At one stationary FoV, record an image, Z and CRISP error after manual
+   focusing, Calibrate, Lock, Initialise FoVs and Start Strategy. This isolates
+   the exact transition.
+2. Test waiting for calibration completion and stable Z before Unlock,
+   replacing the fixed one-second delay.
+3. After calibration, while unlocked and Ready, restore sharp focus, Reset
+   Offset, then Lock. Measure whether locking still changes Z. The backend
+   supports this, but the current GUI lacks the button.
+4. Make managed GUI moves adopt an already verified manual lock instead of
+   unnecessarily recalibrating it.
+
+I would investigate these before increasing LED intensity: both runs pass the
+configured SNR and dither thresholds.
+
+The detailed investigation includes timestamps and proposed fixes. No runtime
+code was changed. A known-good sequence or Reset Offset finding from the
+previous investigations would be particularly useful.
+
+USER:
+and locked after calibration of the autofocus
+
+ASSISTANT:
+Thanks—that confirms you used Calibrate → Lock → Initialise FoVs → Start
+Strategy.
+
+That makes try1’s Idle state at strategy startup unexpected: the lock was lost
+or disabled after you established it. The strategy then recalibrated at the
+displaced Z position.
+
+In try2, the logs explicitly show a later Go to FoV unlocking and recalibrating
+CRISP, despite your earlier manual lock. That is a concrete software path
+capable of replacing your working focus reference.
+
+The priority is therefore to trace why try1 lost its lock and make FoV
+navigation preserve your established lock. Calibration timing remains a
+separate suspect.
+
+USER:
+I tried it with one FOV, what do you think of the logs (try3 and check the logs
+folder) and the image. It looks clear. What happened here vs the other tries
+
+ASSISTANT:
+Try3 looks successful: all four saved images show clear traps, and CRISP kept
+its lock through strategy startup. The key difference is that your established
+lock remained intact.
+
+The try3 log shows:
+
+- 15:53:57: calibration finishes Ready; SNR 6.6, dither −1629, final error −208.
+- 15:56:34: you press Lock; CRISP reports F — In Focus.
+- 15:57:09: Initialise FoVs.
+- 15:57:13: strategy starts and explicitly preserves the existing CRISP lock
+  and settings.
+- No further calibration or unlocking occurs before imaging. All four
+  exposures record Z between −0.08 and +0.01 µm, a span of just 0.09 µm.
+
+Compared with the earlier runs:
+
+Run    What happened
+Try1   CRISP was already Idle at startup, with Z around −100 µm after the
+       first XY move. It then recalibrated there.
+Try2   Go to FoV unlocked and recalibrated CRISP after your manual calibration
+       and lock. Its first saved images nevertheless showed clear traps.
+Try3   Your manual lock survived FoV initialization and startup, with no
+       second calibration and almost no XY travel.
+
+This weakens my earlier suspicion that the one-second Set Gain delay is the
+main cause: try3 used that same sequence successfully. It puts more attention
+on losing or replacing the working lock, and on what happens during XY travel.
+
+It doesn’t yet prove that multiple FoVs cause the problem. Also, the four
+images span only about two seconds, so they establish successful startup
+rather than long-term stability.
+
+The next useful test is two nearby FoVs: establish the sharp manual lock,
+initialise FoVs, then start directly without Go to FoV. Image the first, move
+to the second, then return to the first. That will distinguish a startup
+problem from focus tracking during movement.
+
+USER:
+Before doing the two nearby FoVs, an observation from watching the system in
+live view is that it can often take more than one second to find the focus.
+It may be that if the chip is not already in focus initially, it seems to move
+down to the floor limit and then back up to the ceiling limit looking for a
+good focus point before converging, and if one second is about the time it
+takes to go to the bottom then it ends up stuck there. Explain the distinction
+between losing the lock and what changes occur when using Go to FoV (aka what
+distinct ways can the system lose focus so that we can account for all of them)
+
+ASSISTANT:
+Your observation keeps the timing hypothesis very much alive. Try3 shows that
+the sequence can work when starting near focus; it doesn’t establish that one
+second is sufficient when starting farther away. My earlier conclusion
+weakened that possibility too much.
+
+There are two separate operations—and two different waits—in this code.
+
+Calibration versus convergence after Lock
+
+During Calibrate, the software changes the CRISP settings, resets the offset,
+runs Log Cal and Dither, then sends:
+
+Set Gain → wait 1 second → Unlock
+
+That Unlock is an actual controller command. If Set Gain is still moving Z or
+establishing its reference, the software may interrupt it. Your proposed
+mechanism—interrupting the process near the bottom of its travel—is plausible,
+though the existing logs don’t record enough intermediate state/Z to prove it.
+
+After Lock, the controller actively adjusts Z toward its calibrated reference.
+Navigation normally allows up to 60 seconds while CRISP reports K, rather than
+interrupting it after one second. The manual Lock button itself returns
+promptly while the controller continues working.
+
+Therefore, we need to establish whether the down–up motion you see happens
+during calibration or after pressing Lock. The one-second Unlock directly
+concerns the former.
+
+Also, I wouldn’t yet identify the visible endpoints as physical floor/ceiling
+limits. They could be the configured CRISP excursion bounds; these runs set a
+lock range of 0.1 mm, or 100 µm. ASI distinguishes that excursion limit from
+ordinary focus convergence. Source: CRISP manual.
+
+“Locked” and “sharp” are different conditions
+
+F — In Focus: Feedback is active and the CRISP error meets its tolerance.
+K — correcting: Feedback is active, but the error is outside tolerance. Our
+code still calls this locked.
+R — Ready: CRISP is available, but feedback is disengaged.
+I, D, N, E: Idle, insufficient signal, inhibited, or error; these are not an
+established active lock.
+
+Even F does not independently prove the camera image is sharp: CRISP measures
+a reflected interface, not image sharpness. A changed reference can produce
+a stable lock at the wrong image plane. Source: ASI CRISP manual.
+
+These are the distinct failure routes we should account for:
+
+- Calibration interrupted: A subsequent command arrives before calibration
+  finishes; gain, reference or Z may be unsuitable.
+- Convergence still underway: CRISP remains K while moving toward focus.
+  This is temporary defocus, not necessarily loss of lock.
+- Feedback disengaged: Software, controller interaction, insufficient signal
+  or an error stops active correction.
+- Reference replaced: Recalibration or Reset Offset changes the focal
+  reference; a later F can correspond to a different plane.
+- Tracking fails during XY movement: Changing sample height or reflected
+  signal takes the system outside its useful tracking range.
+- Another workflow changes Z: Saved-Z moves, software autofocus or recovery
+  moves relocate the stage before CRISP resumes.
+- Acquisition accepts unresolved focus: After the current 60-second K timeout,
+  the code can continue imaging because K still counts as locked. That is a
+  separate software weakness.
+
+What Go to FoV changes
+
+Go to FoV invokes the full managed focus workflow, not just an XY move.
+Depending on configuration, it can unlock, move, run software focus, apply a
+different configuration, recalibrate, relock and attempt recovery.
+
+In try2, it specifically did:
+
+XY move → Unlock → full calibration, including offset/settings changes →
+Lock → wait for focus.
+
+That was a deliberate replacement of your established calibration—not
+evidence that CRISP spontaneously lost its lock. In try3, startup preserved
+your existing lock and skipped that replacement.
+
+The most useful next check is therefore a stationary calibration trace,
+recording timestamp, command, CRISP state and Z throughout Set Gain and the
+following Unlock. That directly tests your interruption hypothesis before
+introducing another FoV.
+
+USER:
+Is set gain only run at the beginning or every so often, or is it done at
+every FoV every time? If it is infrequent, is it worth simply increasing that
+wait time from 1s to either when the focus converges or 10/15s has passed
+(whichever comes first) and then see if that works better?
+
+ASSISTANT:
+Set Gain runs whenever the code performs a full CRISP calibration—not
+routinely at every FoV. That includes:
+
+- Clicking Calibrate.
+- A managed FoV move that decides calibration/configuration needs updating.
+- Some lock-loss recovery paths.
+- Workflows explicitly configured to refocus and recalibrate on arrival.
+
+With an established lock and unchanged settings, normal FoV-to-FoV tracking
+should not rerun Set Gain. Try3 ran it once; try2 ran it during your manual
+calibration and again during Go to FoV.
+
+Yes, replacing that one-second wait is worth trying before the two-FoV
+experiment. It adds little overhead when calibration is infrequent and
+directly tests your observation.
+
+One adjustment: during Set Gain we should wait for calibration completion,
+rather than “focus convergence.” Calibration should finish in Ready (R);
+convergence to In Focus (F) happens after the subsequent Lock.
+
+I would use:
+
+1. Send Set Gain.
+2. Poll state and Z until calibration has completed and Z has settled, with
+   a 15-second maximum.
+3. Once complete, continue the sequence.
+4. If it times out, report calibration failure and record the state/Z,
+   rather than silently treating calibration as successful.
+
+We should verify how this controller reports completion: a single R response
+immediately after sending the command may be premature. Logging the transition
+and Z movement will help avoid that.
+
+For the quickest diagnostic, simply extending the existing delay to 15 seconds
+is also reasonable. If that improves reliability, it supports the timing
+hypothesis; polling would then give us a faster, more reliable final
+implementation.
+
+Crucially, this changes the wait after Set Gain—not the separate wait after
+Lock, which already allows up to 60 seconds during managed navigation.
+
+USER:
+As a quick test, set the delay after set gain to 10s and I'll see how it works
+
+ASSISTANT:
+Changed the delay immediately after Set Gain, before Unlock, to 10 seconds.
+Other pauses are unchanged; cancellation still works.
+
+All 15 autofocus tests passed. Restart the hardware GUI before testing so it
+loads the change.
+
+USER:
+In autofocus.py, can you go through why line 669-673 is repeated at line 675?
+Does this redo the calibration? I just changed pause short to pause test in
+the first block so that distinciton doesn't mean anything of significance
+to the repeat
+
+ASSISTANT:
+No—neither block reruns calibration. They repeat the same waiting/cancellation
+pattern around two different hardware operations:
+
+Set Gain                 ← line 667: starts gain calibration
+Wait pause_test          ← lines 669–673: allow it to finish
+Unlock                   ← line 674: sends a new hardware command
+Wait pause_short         ← lines 675–677: allow Unlock to settle
+Optionally Lock          ← lines 679–680
+
+The distinction comes from self._unlock() between the blocks, regardless of
+the pause variable names.
+
+The repeated checks mean:
+
+- _wait_for_calibration_pause(...) waits, returning True if Stop interrupts it.
+- _calibration_cancelled(...) checks for Stop and sends Idle if cancellation
+  was requested.
+- _cancelled_result(...) exits with a cancelled result.
+- The extra check at line 672 catches cancellation arriving just after the
+  first wait finishes, before Unlock.
+
+Without cancellation, those checks send no calibration commands.
+
+There is also a missing assignment in your current edit: you added pause_test
+to __init__, but haven’t stored it as self.pause_test. Alongside the other
+pause assignments, you need:
+
+self.pause_test: float = self._validate_pause(
+    pause=pause_test, name="pause_test"
+)
+
+Otherwise line 669 will raise AttributeError immediately after sending Set
+Gain, preventing the intended wait and subsequent Unlock.
+
+USER:
+Add that in
+
+ASSISTANT:
+Added the validated self.pause_test assignment. All 15 autofocus tests passed.
+
+Restart the hardware GUI before testing the 10-second delay.
+
+USER:
+I restarted gui, why is my venv not active now
+
+ASSISTANT:
+Restarting the GUI shouldn’t deactivate your venv. Activation belongs to each
+terminal session; a new terminal may start without it. The launcher itself
+doesn’t activate an environment.
+
+Your .venv still exists. In your terminal, run:
+
+cd /home/hslab/workspace_python/evomachine_refactor/evomachine
+source .venv/bin/activate
+python scripts/launch_hardware_gui.py
+
+Or launch directly without activation:
+
+.venv/bin/python scripts/launch_hardware_gui.py
+
+If you’re using VS Code’s Run button, select Python: Select Interpreter and
+choose evomachine/.venv/bin/python.
+
+The autofocus edits didn’t change your environment settings. I can’t see your
+terminal’s activation state directly; if this still fails, send the command
+you used and its output.
+
+USER:
+hslab@hslab-microscope:~/workspace_python/evomachine_refactor$ uv run python /home/hslab/workspace_python/evomachine_refactor/evomachine/scripts/launch_hardware_gui.py
+Traceback (most recent call last):
+  File "/home/hslab/workspace_python/evomachine_refactor/evomachine/scripts/launch_hardware_gui.py", line 10, in <module>
+    from evomachine.gui.launchers import hardware_main  # noqa: E402
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hslab/workspace_python/evomachine_refactor/evomachine/evomachine/__init__.py", line 3, in <module>
+    import matplotlib.pyplot as plt
+ModuleNotFoundError: No module named 'matplotlib'
+hslab@hslab-microscope:~/workspace_python/evomachine_refactor$ source venv/bin/activate
+(venv) hslab@hslab-microscope:~/workspace_python/evomachine_refactor$ uv run python /home/hslab/workspace_python/evomachine_refactor/evomachine/scripts/launch_hardware_gui.py
+Traceback (most recent call last):
+  File "/home/hslab/workspace_python/evomachine_refactor/evomachine/scripts/launch_hardware_gui.py", line 10, in <module>
+    from evomachine.gui.launchers import hardware_main  # noqa: E402
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/hslab/workspace_python/evomachine_refactor/evomachine/evomachine/__init__.py", line 3, in <module>
+    import matplotlib.pyplot as plt
+ModuleNotFoundError: No module named 'matplotlib'
+(venv) hslab@hslab-microscope:~/workspace_python/evomachine_refactor$ ^C
+
+we are having issues. Find out why it was working before but not now
+
+ASSISTANT:
+The working environment is intact; your commands selected different Python
+environments. I reproduced both cases:
+
+Launch context                          Python selected          Result
+Parent folder, no activation             Python 3.14              Missing matplotlib
+Parent folder, source venv/bin/activate  Parent venv              Missing matplotlib and PyQt5
+Inside evomachine                        Project .venv, 3.11      GUI imports succeed
+
+Passing the script’s full path doesn’t make uv discover the project beside
+it. Your terminal is currently one directory above the project.
+
+Use this to launch with the verified environment:
+
+cd /home/hslab/workspace_python/evomachine_refactor/evomachine
+.venv/bin/python scripts/launch_hardware_gui.py
+
+I verified that this environment imports the GUI and loads your updated
+autofocus code with the 10-second delay. No dependency installation is needed.
+
+The restart exposed an interpreter-selection difference; the autofocus edits
+didn’t remove packages. The logs don’t establish exactly how your earlier GUI
+was launched.
+
+USER:
+check try4, where 2 FOVs imaged successfully. Check the logs as to why
+
+ASSISTANT:
+Try4 successfully preserved one calibration and lock while moving between the
+two FoVs. All eight images show clear trap structure, including the return
+to FoV0.
+
+The log confirms the new delay was used:
+
+Event                      Time / result
+Set Gain                   17:06:41
+Unlock                     17:06:51 — 10 seconds later
+Calibration finished       Ready, error −161; SNR 6.5, dither 1368
+You pressed Lock           17:06:58, immediately reported F
+Initialise FoVs            17:07:26, no recalibration
+Strategy started           17:08:19, explicitly preserved the existing lock
+
+During acquisition:
+
+- The sequence was FoV0 → FoV1 → FoV0 → FoV1, separated by approximately
+  520 µm in Y.
+- Every recorded navigation arrival and focus outcome reported F — In Focus.
+- Moves commanded XY only; CRISP controlled Z.
+- There was no further Set Gain, offset reset, unlocking or recovery before
+  imaging.
+- The eight TIFFs recorded Z between −0.31 and −0.07 µm, a total span of
+  0.24 µm.
+
+One brief K occurred during your pre-run status checks, immediately followed
+by F. That was temporary correction, not disengagement of the lock.
+
+Compared with the failed attempts, the important difference is continuity:
+calibration produced a usable reference, your manual lock remained active,
+and navigation did not replace it. Unlike try2, this run used the stage’s
+stage.move_fov before initialization—not the managed fov.move operation that
+triggered recalibration.
+
+The result is consistent with the longer delay helping, and confirms that
+two nearby FoVs can work. It doesn’t yet prove the delay caused the
+improvement: try3 also succeeded with the old delay, and try4 avoided the
+extra recalibration path. There are also no intermediate Z readings during
+those ten seconds, so we cannot tell exactly when Set Gain finished.
+
+USER:
+Look through the code and try and determine why try1 and 2 did recalibrate.
+Explain this and why try3 and 4 did not recalibrate.
+
+I have started try5, with >20 FOVs take a look at the files so far (and logs
+in the normal log place) without interrupting the run. Examine why it has
+worked as well
+
+ASSISTANT:
+The recalibrations were triggered by navigation’s configuration bookkeeping.
+Try5 is succeeding because it preserves the established lock and lets CRISP
+settle after each move. I inspected only files and logs; the run was not
+interrupted.
+
+The key code is _ensure_autofocus_config(). It compares:
+
+- The CRISP configuration requested for the FoV.
+- The configuration the navigator remembers applying.
+
+It does not compare against the controller’s actual calibration. Initialise
+FoVs clears that remembered configuration. Manual GUI calibration and Lock
+also don’t tell navigation to adopt the successful calibration. Consequently,
+a managed move can decide calibration is needed even while CRISP reports F.
+
+Strategy startup has a separate protection in prepare_run(): if CRISP is
+already locked, it preserves that lock and its settings.
+
+Try1: At startup, the controller reported Idle, so startup could not preserve
+a lock. On first arrival, navigation reconciled its empty configuration cache
+with the requested/default configuration and calibrated.
+
+Try2: Go to FoV ran outside a strategy, without startup’s preservation
+protection. It arrived with CRISP reporting F, then deliberately unlocked and
+calibrated through the configuration comparison path.
+
+Try3: Started with an existing lock. Startup bypassed first-arrival calibration
+and preserved it.
+
+Try4: Same preservation path. Its earlier stage.move_fov was a direct stage
+move, unlike managed Go to FoV (fov.move).
+
+Try5: Same preservation path as try4, now across 22 FoVs.
+
+For try1, the recalibration trigger is explained, but the preceding failure
+remains unresolved: CRISP was already Idle and Z was approximately −100.52 µm
+before recalibration. The logs don’t show why it reached that state. The
+logged software-focus Configure action only updates settings; it does not
+explain that displacement.
+
+For try2, the distinction is clearer: the software replaced an active lock;
+it wasn’t responding to demonstrated lock loss.
+
+Try5’s snapshot through 17:25:04 shows:
+
+- 132 completed images: 22 FoVs × two channels × three passes.
+- One calibration only, before the run.
+- Set Gain at 17:12:45, followed by Unlock at 17:12:55: the ten-second delay
+  is active.
+- Calibration measurements: SNR 6.5, dither 892, final Ready-state error −10.
+- All 66 recorded focus outcomes were F.
+- No recalibration, focus timeout, explicit autofocus unlocking or logged
+  error during the inspected run.
+
+Try5 also demonstrates why waiting after movement matters. Of 66 arrivals,
+46 needed polling while CRISP reported K: 43 reached F at the next poll,
+approximately two seconds later; three took approximately four seconds.
+Navigation waited successfully rather than treating these corrections as
+lost locks.
+
+CRISP followed Z from roughly −0.3 to +19.2 µm over about 10.9 mm of Y travel,
+with similar heights on repeat passes. I inspected image samples from FoVs
+0, 5, 10, 15 and 21 in the first and third passes; they show clear traps and
+consistent apparent focus.
+
+The ten-second delay may help establish the initial calibration, but this run
+doesn’t isolate that effect. What it establishes is that 22 FoVs work with
+continuous lock preservation and adequate settling time. The main software
+issue exposed by try2 is the inconsistency between managed Go to FoV and
+strategy startup when adopting an already working manual calibration.
+
+I added these findings to the investigation notes. No runtime code was changed.
+
+USER:
+I accidentally stopped try5. look at the rest of the try5 and then make a
+report of everything we have done today with all the explanations of why
+each try failed or succeeded in detail. And all the code changes we have
+made. Make tables and figures where appropriate to help understanding to
+other members of the lab
+
+ASSISTANT:
+Created the detailed lab report:
+
+- Shareable HTML report — figures embedded.
+- Complete report bundle — Markdown, figures, CSVs, analysis script and code
+  patch.
+- Markdown version.
+
+It covers all five trials, recalibration versus lock preservation, the timing
+hypothesis, every code change, test results and the environment issue. Six
+figures show image comparisons, navigation paths, Z tracking and settling
+times.
+
+Try5 finished five complete passes: 220 images, with all 110 recorded focus
+outcomes reporting F. No recalibration or focus timeout occurred during
+acquisition. Camera cleanup errors appeared after your stop request and are
+documented separately.
+
+The report explicitly distinguishes confirmed findings from unresolved
+causes—particularly try1’s initial Z displacement and whether the longer
+Set Gain delay independently improved reliability.
+
+USER:
+make a PDF version too
+
+ASSISTANT:
+Created the PDF report: 18 pages with all tables and figures. I checked the
+page layout and added it to the report bundle.
+
+USER (15 December 2026):
+make a txt file of this conversation so I can pass it to a new ai chat
+
+END OF TRANSCRIPT THROUGH THE REQUEST TO CREATE THIS FILE
+
+All artifact paths are listed near the top. A new AI chat will not automatically
+have access to local paths: attach the report.md or report.pdf as well if its
+full detailed evidence is needed. This text alone contains the main context,
+constraints, code changes, conclusions, and unresolved questions.

@@ -359,7 +359,7 @@ def _log_filename(logging_config: EvoLoggingConfig = DEFAULT_LOGGING_CONFIG) -> 
 filename = _log_filename()
 LOG_DIR: Path = SETTINGS.log_dir
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-file_handler = RotatingFileHandler(LOG_DIR / filename, maxBytes=1000000, backupCount=20)
+file_handler = RotatingFileHandler(LOG_DIR / filename, maxBytes=10000000, backupCount=100)
 file_handler.setFormatter(EVO_FORMATTER)
 file_handler.setLevel(
     min(
